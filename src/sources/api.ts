@@ -1,0 +1,146 @@
+import { z } from 'zod';
+import { apiClient, type ClientOpts } from './api_client.ts';
+import type { Env, Job } from '../config.ts';
+import type { Describe } from '../cosmos.ts';
+import { apiError, keyOf, type Answer, type Connector, type Step } from '../connector.ts';
+import { CONNECTORS } from '../connectors.ts';
+import { OrbitError } from '../error.ts';
+import { flatten } from '../records.ts';
+import { storedCursor } from '../state.ts';
+import type { Batch, Json, Source } from '../source.ts';
+
+// P4.1. One connector drives the loop; this file owns the checkpoint rules (D4, D7) and nothing API-specific.
+// The stored cursor is { v: connector version, s: connector state }. A cursor with another version starts over (D4).
+const cursorShape = z.object({ v: z.number().int(), s: z.json() });
+
+export type ApiConfig = Extract<Job['source'], { type: 'api' }>;
+
+export interface ApiSourceOpts extends ClientOpts {
+  connector?: Connector; // a test seam; normally the registry entry named by the job's `connector`
+}
+
+export type ApiSource = Source & { stats(): Record<string, number> };
+
+// Two keys name the same columns, in any order.
+const sameKey = (a: readonly string[], b: readonly string[]) => [...a].sort().join('\0') === [...b].sort().join('\0');
+
+export function apiSource(job: Job, cfg: ApiConfig, env: Env, opts: ApiSourceOpts = {}): ApiSource {
+  const connector = opts.connector ?? CONNECTORS[cfg.connector];
+  if (!connector) throw apiError('config', `job '${job.name}': unknown connector '${cfg.connector}'`);
+
+  const settings = connector.settings.safeParse(cfg.settings);
+  if (!settings.success) throw apiError('config', `job '${job.name}': ${z.prettifyError(settings.error)}`);
+
+  const token = env[cfg.token_env];
+  if (!token) throw apiError('config', `job '${job.name}': environment variable ${cfg.token_env} is not set`);
+
+  const client = apiClient(connector, token, opts);
+  const counters: Record<string, number> = {};
+  const count = (name: string, n: number) => {
+    if (n) counters[name] = (counters[name] ?? 0) + n;
+  };
+
+  // P4.2 D4, D2, D8: what /describe must say for this job's records to land. Each rule is one zod issue, so the
+  // message names the rule that failed. `orbit check` and run start both read it.
+  const mapped = Object.values(job.mapping ?? {});
+  const key = keyOf(connector, settings.data);
+  const tableShape = z
+    .looseObject({
+      write_mode: z.literal('upsert', { error: 'an API source writes only upsert tables (P4.2 D4)' }),
+      key: z.array(z.string()),
+      columns: z.array(z.looseObject({ name: z.string() })),
+    })
+    .superRefine((d, ctx) => {
+      if (!sameKey(d.key, key)) {
+        ctx.addIssue({ code: 'custom', message: `the table key [${d.key.join(', ')}] is not the connector's key [${key.join(', ')}] (P4.2 D2)`, path: ['key'] });
+      }
+      const names = new Set(d.columns.map((c) => c.name));
+      const absent = mapped.filter((c) => !names.has(c));
+      if (absent.length) {
+        ctx.addIssue({ code: 'custom', message: `mapped column(s) not in the table: ${absent.join(', ')} (P4.2 D8)`, path: ['columns'] });
+      }
+    });
+
+  // A read answer must match the connector's shape. A mismatch is `bad_response`; the connector never guesses (D6).
+  // P4.2 D3: a value with no flat form is left out here, and the summary counts it.
+  const read = (state: Json | null, answer: Answer): Step => {
+    try {
+      const step = connector.read(settings.data, state, answer);
+      const records = step.records.map((r) => {
+        const flat = flatten(r.row);
+        count('values_left_out', flat.left_out);
+        return { ...r, row: flat.row };
+      });
+      return { ...step, records };
+    } catch (e) {
+      if (e instanceof z.ZodError) throw apiError('bad_response', `job '${job.name}': the answer does not have the documented shape`);
+      throw e;
+    }
+  };
+
+  // The state to resume from. A different version means start over (D4); a corrupt state is a state error (P1.3).
+  const resume = (after: Json | null): Json | null => {
+    if (after === null) return null;
+    const stored = storedCursor(cursorShape, job, after);
+    return stored.v === connector.version ? storedCursor(connector.state, job, stored.s) : null;
+  };
+
+  return {
+    async *batches(after, { dryRun = false } = {}) {
+      let state = resume(after);
+      for (;;) {
+        const req = connector.request(settings.data, state);
+        // D5: a dry run sends free requests only. A billable one stops it, so nothing is spent by a preview.
+        if (dryRun && req.billable) {
+          const spend = connector.estimate?.(settings.data); // P4.3 D5: what the run would cost, when the connector can say
+          const cost = spend ? `; this run could spend up to ${JSON.stringify(spend)}` : '';
+          throw apiError('billable_dry_run', `job '${job.name}': dry run stopped, the next request is billable (${req.method} ${new URL(req.url).pathname}) and was not sent${cost}`);
+        }
+        const step = read(state, await client.send(req));
+        for (const [name, n] of Object.entries(step.counters ?? {})) count(name, n);
+        const moved = JSON.stringify(step.state) !== JSON.stringify(state);
+
+        // P4.3 D3, D5: a failed or expired job clears its handle before the run fails. The cleared state is
+        // checkpointed first, so the next run starts a new job instead of failing on the same dead one.
+        if (step.failure) {
+          if (moved) yield { rows: [], refs: [], cursorAfter: { v: connector.version, s: step.state } };
+          throw apiError(step.failure.class, `job '${job.name}': ${step.failure.message}`);
+        }
+
+        // D7: a batch with no rows is still a checkpoint when the state moved, such as a job id after a start.
+        // A poll that changes nothing is not checkpointed, so polling does not write the state file.
+        if (step.records.length > 0 || moved) {
+          const batch: Batch = {
+            rows: step.records.map((r) => r.row),
+            refs: step.records.map((r) => r.ref),
+            cursorAfter: { v: connector.version, s: step.state },
+          };
+          yield batch;
+        }
+        state = step.state;
+        if (!step.more) return;
+        if (step.wait_ms) await client.pause(step.wait_ms);
+      }
+    },
+
+    // D5: `orbit check` sends the connector's free probe only, which proves the credential and the settings.
+    async check() {
+      const req = connector.probe(settings.data);
+      if (req.billable) throw new OrbitError('internal', `job '${job.name}': the connector's probe request is billable`);
+      await client.send(req);
+      return null;
+    },
+
+    // P4.2 D2, D4, D8: the table must be upsert, keyed by the connector's key, and hold every mapped column.
+    tableProblem(d: Describe) {
+      const parsed = tableShape.safeParse(d);
+      return parsed.success ? null : z.prettifyError(parsed.error);
+    },
+
+    // The summary line's counters (P4.1 D6): requests and waits, then whatever the connector reports.
+    stats: () => ({ requests: client.stats.requests, waited_ms: client.stats.waited_ms, ...counters }),
+
+    // P4.3 D4: the connector's worst-case spend for these settings. `orbit check` prints it; no request is sent.
+    estimate: () => connector.estimate?.(settings.data) ?? {},
+  };
+}

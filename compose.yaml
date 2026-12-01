@@ -1,0 +1,17 @@
+# `docker compose up -d` runs `orbit serve` and restarts it after crashes and reboots (once the Docker service starts).
+services:
+  orbit:
+    build: .
+    image: orbit:local
+    restart: unless-stopped
+    init: true
+    # Cosmos listens on the host's 127.0.0.1:8080, so the container shares the host network.
+    network_mode: host
+    # Only the variables the config names are passed in. Compose reads them from .env for interpolation.
+    environment:
+      RIFT_SUPABASE: ${RIFT_SUPABASE:?set RIFT_SUPABASE in .env}
+    # The Docker daemon cannot bind-mount from this project folder (a FUSE mount), so the config and state live in ORBIT_HOME.
+    volumes:
+      - ${ORBIT_HOME:-/home/gaby/orbit-deploy}/orbit.config.yaml:/app/config/orbit.config.yaml:ro
+      - ${ORBIT_HOME:-/home/gaby/orbit-deploy}/state:/app/state
+    command: ["serve"]
