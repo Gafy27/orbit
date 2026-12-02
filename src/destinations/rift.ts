@@ -6,11 +6,11 @@ import type { Env } from '../config.ts';
 import { destinationSyncMode, nature, type DestinationDeclaration } from '../contract.ts';
 import type { Destination, DestinationConnector, DestinationOpts, Sent, SendOpts, Table } from '../destination.ts';
 import { OrbitError, safeJson } from '../error.ts';
-import { DONE, httpClient, type Refusal, type Step } from '../http.ts';
+import { DONE, httpClient, type Refusal, type Reply, type Step } from '../http.ts';
 import { envName, name, secureUrl } from '../schema.ts';
 import { fileItem, type FileItem, type Payload } from '../source.ts';
 
-// The Rift connector (P6.4, P7.3 D3). A sink for file batches: it writes each file to a non-main `agent/` branch and
+// The Rift connector (P6.4, P7.3 D3). A sink for file batches: it writes each file to the configured branch and
 // acknowledges a batch by a commit that carries the cursor. The branch rules, the path rules, the key and the wire calls
 // are all here; the core sees only the Destination seam. Rift's routes are as P6.4 D1 records them; see the note on
 // `openRift` before the first live run.
@@ -29,10 +29,11 @@ const CLASS_OF_STATUS: Readonly<Record<number, string>> = { 401: 'auth', 403: 'f
 
 // ---- settings ------------------------------------------------------------------
 
-// `agent/<name>/<topic>`: the only namespace Orbit writes. `main` is not in it, so `main` is refused by the same rule.
+// Any branch name made of segments joined by "/", e.g. `main`, `dev` or `agent/orbit/topic`. The owner relaxed the
+// agent/ namespace rule (P6.4 D2): the segment rules above still apply to every part.
 const branch = z
   .string()
-  .regex(new RegExp(`^agent(?:/${SEGMENT}){2,}$`), 'agent/<name>/<topic>: Orbit writes only its own agent/ namespace, never main (P6.4 D2)');
+  .regex(new RegExp(`^${SEGMENT}(?:/${SEGMENT})*$`), 'a branch: parts joined by "/", each with letters, digits and single hyphens (P6.4 D2)');
 
 // Folders joined by "/". Each folder is made safe as a file name is. "." and ".." are refused, not rewritten.
 export const pathPrefix = z
@@ -100,6 +101,10 @@ export function riftPath(prefix: string[], rel: string, maxLength: number, tag?:
 // ---- the connector ----------------------------------------------------------------
 
 const statReply = z.looseObject({ checksum: z.string().min(1) });
+// Rift's file routes refuse the agent key (rk_). The key is exchanged at POST /v1/agent/session for a session token (rst_)
+// that lasts expires_in seconds (1800 in practice). The token is renewed a minute before it expires.
+const sessionReply = z.looseObject({ session_token: z.string().min(1), expires_in: z.number().positive() });
+const SESSION_RENEW_MS = 60_000;
 const md5 = (bytes: Buffer): string => createHash('md5').update(bytes).digest('hex');
 
 // The Rift key, read from its variable or its file (P6.4 D8). Read at open, so a missing reference fails Check (exit 2)
@@ -134,8 +139,30 @@ export function openRift(settings: RiftSettings, env: Env, opts: DestinationOpts
   const http = httpClient({ label, fetch: opts.fetch, retry: opts.retry, onRetry: opts.onRetry });
   const base = new URL(`/v1/ws/${encodeURIComponent(settings.space)}`, settings.base_url).href;
 
-  const send = (url: string, init: RequestInit) =>
-    http.exchange(url, { ...init, headers: { Authorization: `Bearer ${key}`, ...init.headers } });
+  // The session token is held in memory only: never logged, never in an error message. A 401 on a file route renews it
+  // once, so a run that outlives a token still finishes; a second 401 is the caller's to classify.
+  let session: { token: string; expiresAt: number } | undefined;
+  async function sessionToken(renew: boolean): Promise<string> {
+    if (!renew && session !== undefined && Date.now() < session.expiresAt - SESSION_RENEW_MS) return session.token;
+    const r = await http.exchange(new URL('/v1/agent/session', settings.base_url).href, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}` },
+    });
+    const parsed = sessionReply.safeParse(safeJson(r.text));
+    if (!r.ok || !parsed.success) {
+      throw new OrbitError('destination', `${label}: the agent key was not exchanged for a session (HTTP ${r.status})`, {
+        details: { class: CLASS_OF_STATUS[r.status] ?? 'destination' },
+      });
+    }
+    session = { token: parsed.data.session_token, expiresAt: Date.now() + parsed.data.expires_in * 1000 };
+    return session.token;
+  }
+  const send = async (url: string, init: RequestInit): Promise<Reply> => {
+    const call = async (renew: boolean) =>
+      http.exchange(url, { ...init, headers: { Authorization: `Bearer ${await sessionToken(renew)}`, ...init.headers } });
+    const first = await call(false);
+    return first.status === 401 ? call(true) : first;
+  };
   const refuse = (r: Refusal) => http.refusedError(r, { class: CLASS_OF_STATUS[r.status] ?? 'destination' });
   const objectUrl = (path: string) => {
     const url = new URL(`${base}/object`);
@@ -167,10 +194,12 @@ export function openRift(settings: RiftSettings, env: Env, opts: DestinationOpts
   // back as 'precondition' so the caller can read the path again; it is not thrown.
   async function change(what: 'put' | 'delete', path: string, checksum: string | undefined, body?: Buffer): Promise<'done' | 'precondition'> {
     return http.retrying<'done' | 'precondition'>(what, async (): Promise<Step<'done' | 'precondition'>> => {
-      const r = await send(objectUrl(path), {
-        method: what === 'put' ? 'PUT' : 'DELETE',
+      // Rift's put is POST /put with the branch, path and bytes in the body; its object route takes DELETE only (probed
+      // with OPTIONS: `object` allows DELETE, `put` allows POST). A delete is DELETE on the object route.
+      const r = await send(what === 'put' ? `${base}/put` : objectUrl(path), {
+        method: what === 'put' ? 'POST' : 'DELETE',
         headers: { ...precondition(checksum), ...(body && { 'Content-Type': 'application/json' }) },
-        ...(body && { body: JSON.stringify({ content_base64: body.toString('base64') }) }),
+        ...(body && { body: JSON.stringify({ branch: settings.branch, path, content_base64: body.toString('base64') }) }),
       });
       if (r.status === 412) return { done: true, value: 'precondition' };
       const bad = http.classify(r);

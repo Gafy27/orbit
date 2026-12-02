@@ -75,3 +75,10 @@ jobs:
           - https://www.kickstarter.com/discover/advanced?term=AI%20agent&sort=popularity
         include: 'agents?\b|agentic|\bMCP\b|computer[- ]use|browser automation|voice ai|ai employee|copilot|\bevals?\b'
     target: { type: cosmos, base_url: http://127.0.0.1:8080, org: firsthire, table: targets }
+
+  # Google Drive "cv" folder into the Rift job space, on main, under cv/. Scheduled hourly under serve.
+  # Run once by hand: orbit run drive_cv (a dry run first: orbit run --dry-run drive_cv).
+  - name: drive_cv
+    interval: 1h
+    source: { type: gdrive, credential: drive, folder_id: 1dakAYZtUZO6Z8S43FCRaCrCh_dVy6dGq }
+    target: { type: rift, base_url: https://api.rift.gripe, space: job, branch: main, path_prefix: cv, key_env: RIFT_KEY }

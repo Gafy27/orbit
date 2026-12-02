@@ -44,6 +44,7 @@ function fakeRift(hook?: (path: string, objects: Map<string, Buffer>) => void) {
   const commits: { branch: string; message: string }[] = [];
   const calls: { method: string; route: string; path: string | null; headers: Record<string, string> }[] = [];
   let puts = 0;
+  let sessions = 0;
   const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
   const fetch = (async (url: string | URL, init: RequestInit = {}) => {
     const u = new URL(String(url));
@@ -52,6 +53,16 @@ function fakeRift(hook?: (path: string, objects: Map<string, Buffer>) => void) {
     const method = init.method ?? 'GET';
     const path = u.searchParams.get('path');
     calls.push({ method, route, path, headers });
+    // Rift's session route: the agent key (any bearer that is not a session token) buys a 30-minute session token (P6.4 D8).
+    if (route === 'session') {
+      if ((headers.Authorization ?? '').startsWith('Bearer rst_')) return reply(401, { code: 'unauthorized' });
+      sessions++;
+      return reply(201, { session_token: `rst_session-${sessions}`, expires_in: 1800 });
+    }
+    // The file routes refuse the agent key (rk_) and accept only a session token the session route issued.
+    if (!/^Bearer rst_session-\d+$/.test(headers.Authorization ?? '')) {
+      return reply(401, { code: 'unauthorized', message: 'missing or invalid API key' });
+    }
     if (route === 'commit') {
       const { branch, message } = JSON.parse(String(init.body)) as { branch: string; message: string };
       commits.push({ branch, message });
@@ -63,7 +74,9 @@ function fakeRift(hook?: (path: string, objects: Map<string, Buffer>) => void) {
     }
     // object: PUT is a conditional create or replace, DELETE a conditional remove (P6.4 D4, D7). The object is read when
     // the precondition is checked, so a write that lands between a read and a put is seen.
-    const key = path ?? '';
+    // put is POST /put with the branch, path and bytes in the body; the object route takes DELETE only (a PUT there is a 405).
+    const body = init.body ? (JSON.parse(String(init.body)) as { path?: string; content_base64?: string }) : {};
+    const key = route === 'put' ? (body.path ?? '') : (path ?? '');
     const refusedIf = (): Response | undefined => {
       const current = objects.get(key);
       const ifMatch = headers['If-Match'];
@@ -71,13 +84,12 @@ function fakeRift(hook?: (path: string, objects: Map<string, Buffer>) => void) {
       if (ifMatch !== undefined && (!current || md5(current) !== ifMatch)) return reply(412, { code: 'precondition_failed' });
       return undefined;
     };
-    if (method === 'PUT') {
+    if (route === 'put' && method === 'POST') {
       puts++;
       hook?.(key, objects);
       const refused = refusedIf();
       if (refused) return refused;
-      const { content_base64 } = JSON.parse(String(init.body)) as { content_base64: string };
-      objects.set(key, Buffer.from(content_base64, 'base64'));
+      objects.set(key, Buffer.from(body.content_base64 ?? '', 'base64'));
       return reply(200, {});
     }
     if (method === 'DELETE') {
@@ -89,7 +101,7 @@ function fakeRift(hook?: (path: string, objects: Map<string, Buffer>) => void) {
     }
     return reply(405, { code: 'method' });
   }) as typeof globalThis.fetch;
-  return { fetch, objects, commits, calls, puts: () => puts };
+  return { fetch, objects, commits, calls, puts: () => puts, sessions: () => sessions };
 }
 
 // A file on disk and the change that names it. `ref` is the source's own id for the file.
@@ -109,19 +121,21 @@ const MIRROR = { sync_mode: 'overwrite' as const, cursor_after: { page: 2 } };
 // ---- settings (zod) -----------------------------------------------------------
 
 describe('rift settings are read from zod (P6.4 D2, D8, P7.3 D3)', () => {
-  it('accepts an agent/<name>/<topic> branch', () => {
+  it('accepts an agent/<name>/<topic> branch, and main and dev', () => {
     assert.equal(settingsWith().branch, 'agent/orbit/drive-contracts');
+    assert.equal(settingsWith({ branch: 'main' }).branch, 'main');
+    assert.equal(settingsWith({ branch: 'dev' }).branch, 'dev');
   });
 
-  it('refuses main, and every branch outside the agent/ namespace', () => {
-    for (const branch of ['main', 'feature/x', 'agent/orbit', 'agent/orbit/']) {
-      assert.throws(() => settingsWith({ branch }), /agent\/<name>\/<topic>/, branch);
+  it('refuses empty parts, leading or trailing slashes', () => {
+    for (const branch of ['', '/main', 'main/', 'agent//orbit', 'agent/orbit/']) {
+      assert.throws(() => settingsWith({ branch }), /parts joined by/, branch);
     }
   });
 
   it('refuses dots and doubled or edge hyphens in a branch segment (Rift naming rules, P6.4 D2)', () => {
-    for (const branch of ['agent/orbit/a.b', 'agent/orbit/a--b', 'agent/orbit/-a', 'agent/orbit/a-']) {
-      assert.throws(() => settingsWith({ branch }), /agent\/<name>/, branch);
+    for (const branch of ['agent/orbit/a.b', 'agent/orbit/a--b', 'agent/orbit/-a', 'agent/orbit/a-', 'dev.x']) {
+      assert.throws(() => settingsWith({ branch }), /parts joined by/, branch);
     }
   });
 
@@ -208,7 +222,7 @@ describe('one batch is staged file by file, then committed once with the cursor 
     const sent = await dest.send(await dest.describe(), [file('put', 'a.txt', 'hello')], KEEP);
     assert.equal(sent.sent, 1);
     assert.equal(fake.objects.get('a.txt')?.toString(), 'hello');
-    const put = fake.calls.find((c) => c.method === 'PUT');
+    const put = fake.calls.find((c) => c.route === 'put');
     assert.equal(put?.headers['If-None-Match'], '*');
     assert.equal(fake.commits.length, 1);
     const [head, cursor] = fake.commits[0]?.message.split('\n') ?? [];
@@ -217,12 +231,35 @@ describe('one batch is staged file by file, then committed once with the cursor 
     assert.deepEqual(JSON.parse(Buffer.from(cursor?.replace('orbit-cursor: ', '') ?? '', 'base64url').toString()), { page: 2 });
   });
 
-  it('sends the agent key as a bearer token and never puts it in a message', async () => {
+  it('exchanges the agent key once for a session token, sends only that on file routes, and never puts either in a message', async () => {
     const fake = fakeRift();
     const dest = open(fake);
     await dest.send(await dest.describe(), [file('put', 'a.txt', 'x')], KEEP);
-    assert.ok(fake.calls.every((c) => c.headers.Authorization === 'Bearer rift-secret-key-123'));
-    assert.ok(fake.commits.every((c) => !c.message.includes('rift-secret-key-123')));
+    const exchanges = fake.calls.filter((c) => c.route === 'session');
+    assert.equal(exchanges.length, 1);
+    assert.equal(exchanges[0]?.headers.Authorization, 'Bearer rift-secret-key-123');
+    assert.equal(fake.sessions(), 1);
+    assert.ok(fake.calls.filter((c) => c.route !== 'session').every((c) => c.headers.Authorization === 'Bearer rst_session-1'));
+    assert.ok(fake.commits.every((c) => !c.message.includes('rift-secret-key-123') && !c.message.includes('rst_')));
+  });
+
+  it('renews the session once when a file route answers 401 mid-run, then finishes the write (P6.4 D8)', async () => {
+    const fake = fakeRift();
+    let expireNext = false;
+    const flaky = (async (url: string | URL, init?: RequestInit) => {
+      const route = new URL(String(url)).pathname.split('/').pop();
+      if (expireNext && route !== 'session') {
+        expireNext = false;
+        return new Response(JSON.stringify({ code: 'unauthorized' }), { status: 401 });
+      }
+      return fake.fetch(url, init);
+    }) as typeof fetch;
+    const dest = openRift(settingsWith(), env, { fetch: flaky, retry: { base_ms: 1, cap_ms: 2 } });
+    await dest.send(await dest.describe(), [file('put', 'a.txt', 'x')], KEEP); // the first session is in use now
+    expireNext = true;
+    await dest.send(await dest.describe(), [file('put', 'b.txt', 'y')], KEEP);
+    assert.equal(fake.sessions(), 2);
+    assert.equal(fake.commits.length, 2);
   });
 
   it('writes nothing and commits nothing when the content is already there (P6.4 D6)', async () => {
@@ -244,7 +281,7 @@ describe('one batch is staged file by file, then committed once with the cursor 
     await dest.send(table, [file('put', 'a.txt', 'v1')], KEEP);
     await dest.send(table, [file('put', 'a.txt', 'v2')], KEEP);
     assert.equal(fake.objects.get('a.txt')?.toString(), 'v2');
-    const last = fake.calls.filter((c) => c.method === 'PUT').at(-1);
+    const last = fake.calls.filter((c) => c.route === 'put').at(-1);
     assert.equal(last?.headers['If-Match'], md5('v1'));
     assert.equal(fake.commits.length, 2);
   });

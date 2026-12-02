@@ -95,8 +95,12 @@ function fakeRift() {
     const url = new URL(String(input));
     if (url.hostname !== 'rift.example') return json({ error: 'not_found' }, 404);
     const route = url.pathname.split('/').pop();
-    const path = url.searchParams.get('path') ?? '';
+    // put is POST /put with the path in the body; stat and delete keep the path in the query (P6.4 D5).
+    const path = route === 'put' ? String(JSON.parse(String(init.body ?? '{}')).path ?? '') : (url.searchParams.get('path') ?? '');
     const headers = (init.headers ?? {}) as Record<string, string>;
+    // The session route exchanges the agent key; the file routes accept only the session token it issued (P6.4 D8).
+    if (route === 'session') return json({ session_token: 'rst_session-1', expires_in: 1800 }, 201);
+    if (headers.Authorization !== 'Bearer rst_session-1') return json({ error: 'unauthorized' }, 401);
     if (route === 'commit') {
       commits.push(JSON.parse(String(init.body)).message);
       return json({});
