@@ -2,71 +2,19 @@ import { readFileSync } from 'node:fs';
 import { Cron } from 'croner';
 import { parse } from 'yaml';
 import { z } from 'zod';
-import { CONNECTORS } from './connectors.ts';
+import { configuredCollection } from './contract.ts';
+import { targetSchema } from './destination.ts';
 import { OrbitError } from './error.ts';
+import { credentialName, credentialSchema } from './grant.ts';
+import { SERVE_NAME } from './state.ts';
+import { sourceSchema } from './source.ts';
 
 export type Env = Record<string, string | undefined>;
 
-// Secrets never live in the config: only the *names* of environment variables (D3).
-const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'must be an environment variable name');
+// The job file holds no secrets: only the *names* of environment variables (D3). Each connector checks its own keys;
+// `source` and `target` are unions built from the connector registries (source.ts, destination.ts), so this file
+// names no connector (P7.1 D2).
 const name = z.string().min(1);
-const names = z.array(name).min(1);
-const httpUrl = z.url({ protocol: /^https?$/ });
-
-const postgres = z.strictObject({
-  type: z.literal('postgres'),
-  dsn_env: envName.default('SOURCE_DATABASE_URL'),
-  // A table or a view. Joins and filters belong in a view (P2.1).
-  table: name,
-  columns: names.optional(), // default: all columns
-  watermark: name.optional(), // no watermark: full mode, re-read every run (P2.1 D2)
-  key: names,
-  // Rows changed in the last `lag_seconds` wait for the next run. Timestamp watermarks only (P2.1 D1).
-  lag_seconds: z.number().nonnegative().default(30),
-  statement_timeout_ms: z.number().int().positive().default(60_000),
-});
-
-// The single list of formats: the S3 reader table (s3.ts) is keyed by it, so adding one is a type error until it has a reader.
-const formats = ['jsonl', 'csv'] as const;
-export type Format = (typeof formats)[number];
-
-const s3 = z
-  .strictObject({
-    type: z.literal('s3'),
-    bucket: name,
-    prefix: z.string().default(''),
-    format: z.enum(formats),
-    delimiter: z.string().length(1).optional(), // csv only; default ','
-    region: name.optional(), // default: the SDK's own chain (AWS_REGION, profile)
-    endpoint: httpUrl.optional(), // MinIO, R2
-    force_path_style: z.boolean().optional(),
-  })
-  .refine((s) => s.format === 'csv' || s.delimiter === undefined, {
-    message: 'delimiter applies to format csv only',
-    path: ['delimiter'],
-  });
-
-// An HTTP API (P4.1). `connector` names a registry entry; its `settings` are checked against that connector's own
-// schema in the job refinement below, so this file never lists a connector.
-const api = z.strictObject({
-  type: z.literal('api'),
-  connector: name,
-  token_env: envName, // the bearer token's variable; the same `*_env` rule as every other secret (D3)
-  settings: z.record(z.string(), z.unknown()).default({}),
-});
-
-const target = z.strictObject({
-  base_url: httpUrl
-    .refine((u) => !new URL(u).username && !new URL(u).password, 'no credentials in the URL; use token_env'),
-  org: name,
-  table: name,
-  token_env: envName.optional(),
-  // Byte cap on one POST body (P1.2 D2). Cosmos's own limit is 1 MB; 1,000,000 is safe for both spellings.
-  max_body_bytes: z.number().int().positive().default(1_000_000),
-});
-
-// The job name that the serve process lock takes: `<state_dir>/serve.lock` (P5.1 D3). No job may use it.
-export const SERVE_NAME = 'serve';
 
 // ---- schedules (P5.1 D2, D6, D7) -------------------------------------------
 
@@ -112,9 +60,11 @@ const job = z
       .string()
       .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, ".", "_" and "-" only')
       .refine((n) => n !== SERVE_NAME, `'${SERVE_NAME}' is reserved for the serve process lock`),
-    source: z.discriminatedUnion('type', [postgres, s3, api]),
-    target,
+    source: sourceSchema,
+    target: targetSchema,
     mapping: z.record(name, name).optional(),
+    // P7.2 D4: the job's configured catalog. Omitted: the source's first collection, with every mode resolved.
+    collections: z.array(configuredCollection).min(1).optional(),
     batch_size: z.number().int().positive().default(1000),
     // Rejected rows a run may skip before it stops (P3.1 D3). 0: the first one fails the run.
     max_rejects_per_run: z.number().int().nonnegative().default(0),
@@ -129,20 +79,6 @@ const job = z
   .refine((j) => !j.manual || (j.interval === undefined && j.schedule === undefined), {
     message: 'a manual job has no interval or schedule',
     path: ['manual'],
-  })
-  .superRefine((j, ctx) => {
-    if (j.source.type !== 'api') return;
-    const { connector, settings } = j.source;
-    const impl = CONNECTORS[connector];
-    if (!impl) {
-      const known = Object.keys(CONNECTORS).join(', ') || 'none yet';
-      ctx.addIssue({ code: 'custom', message: `unknown connector '${connector}' (known: ${known})`, path: ['source', 'connector'] });
-      return;
-    }
-    const parsed = impl.settings.safeParse(settings);
-    if (!parsed.success) {
-      ctx.addIssue({ code: 'custom', message: z.prettifyError(parsed.error), path: ['source', 'settings'] });
-    }
   });
 
 const config = z
@@ -150,6 +86,8 @@ const config = z
     timezone: timezone.default('UTC'),
     default_interval: duration.optional(),
     default_schedule: cron.optional(),
+    // P6.6: a person's grant, named by its client's environment variables. `orbit auth NAME` consents to it once.
+    credentials: z.record(credentialName, credentialSchema).default({}),
     jobs: z
       .array(job)
       .min(1)
@@ -158,6 +96,18 @@ const config = z
   .refine((c) => c.default_interval === undefined || c.default_schedule === undefined, {
     message: 'set default_interval or default_schedule, not both',
     path: ['default_schedule'],
+  })
+  // A Drive source reads with a grant, so the credential it names must be in `credentials` (P6.6).
+  .superRefine((c, ctx) => {
+    c.jobs.forEach((j, i) => {
+      if (j.source.type === 'gdrive' && c.credentials[j.source.credential] === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `job '${j.name}': no credentials entry named '${j.source.credential}'`,
+          path: ['jobs', i, 'source', 'credential'],
+        });
+      }
+    });
   })
   .transform((c) => ({ ...c, jobs: c.jobs.map((j) => ({ ...j, cadence: cadenceOf(j, c) })) }));
 

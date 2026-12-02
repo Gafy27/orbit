@@ -1,11 +1,26 @@
 import { Client, types } from 'pg';
 import { z } from 'zod';
 import type { Env, Job, PostgresConfig } from '../config.ts';
+import { sourceCollection } from '../contract.ts';
 import { OrbitError } from '../error.ts';
+import { envName, name, names } from '../schema.ts';
 import { storedCursor } from '../state.ts';
 import type { Json, Row, Source } from '../source.ts';
 
 // P2.1. Keyset pages over `(watermark, key)`; the cursor holds the database's own text, never a JS Date.
+
+export const postgresSettings = z.strictObject({
+  type: z.literal('postgres'),
+  dsn_env: envName.default('SOURCE_DATABASE_URL'),
+  // A table or a view. Joins and filters belong in a view (P2.1).
+  table: name,
+  columns: names.optional(), // default: all columns
+  watermark: name.optional(), // no watermark: full mode, re-read every run (P2.1 D2)
+  key: names,
+  // Rows changed in the last `lag_seconds` wait for the next run. Timestamp watermarks only (P2.1 D1).
+  lag_seconds: z.number().nonnegative().default(30),
+  statement_timeout_ms: z.number().int().positive().default(60_000),
+});
 
 // P2.3 D2: these types reach the mapper as the database's own text: no Date (drops microseconds), no float (drops digits).
 // Everything else is pg's default; bytea becomes base64. Known gap: array OIDs are not exported by pg-types, so arrays of
@@ -154,6 +169,15 @@ export function postgresSource(job: Job, cfg: PostgresConfig, env: Env): Source 
     incremental && after !== null ? storedCursor(cursorShape, job, after) : undefined;
 
   return {
+    // P7.2 D1: the configured table is the one collection. A watermark makes it incremental (P2.1 D2); none means full.
+    catalog: () => [
+      sourceCollection.parse({
+        name: cfg.table,
+        sync_modes: [incremental ? 'incremental' : 'full_refresh'],
+        default_cursor_field: cfg.watermark,
+        default_primary_key: cfg.key,
+      }),
+    ],
     async *batches(after) {
       const client = await open();
       try {

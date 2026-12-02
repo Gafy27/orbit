@@ -1,57 +1,64 @@
 timezone: UTC
 default_interval: 30m
+# P6.6: the Google OAuth client for Drive. `orbit auth drive` consents to it once. No job uses it yet.
+credentials:
+  drive:
+    provider: gdrive
+    client_id_env: GOOGLE_CLIENT_ID
+    client_secret_env: GOOGLE_CLIENT_SECRET
+    scopes: [https://www.googleapis.com/auth/drive.readonly]
 jobs:
   - name: workspaces
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.workspaces, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: workspaces }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: workspaces }
 
   - name: memberships
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.memberships, key: [workspace_id, principal_id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: memberships }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: memberships }
 
   - name: staged_writes
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.staged_writes, key: [workspace_id, branch, path] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: staged_writes }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: staged_writes }
 
   - name: pending_uploads
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.pending_uploads, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: pending_uploads }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: pending_uploads }
 
   - name: audit_log
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.audit_log, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: audit_log }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: audit_log }
 
   - name: principals
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.principals, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: principals }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: principals }
 
   - name: account_access
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.account_access, key: [email] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: account_access }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: account_access }
 
   - name: browser_logins
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.browser_logins, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: browser_logins }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: browser_logins }
 
   - name: browser_sessions
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.browser_sessions, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: browser_sessions }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: browser_sessions }
 
   - name: account_keys
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.account_keys, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: account_keys }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: account_keys }
 
   - name: api_keys
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.api_keys, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: api_keys }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: api_keys }
 
   - name: refresh_tokens
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.refresh_tokens, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: refresh_tokens }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: refresh_tokens }
 
   - name: session_tokens
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.session_tokens, key: [id] }
-    target: { base_url: http://127.0.0.1:8080, org: rift, table: session_tokens }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: session_tokens }
 
   # Firecrawl extraction into firsthire.targets (P4.3 D6). Manual: each run spends credits (5 per URL), so the
   # scheduler must never start it. Run with: FIRECRAWL_API_KEY=... orbit run firecrawl_targets
@@ -67,4 +74,4 @@ jobs:
           - https://betalist.com/topics/artificial-intelligence
           - https://www.kickstarter.com/discover/advanced?term=AI%20agent&sort=popularity
         include: 'agents?\b|agentic|\bMCP\b|computer[- ]use|browser automation|voice ai|ai employee|copilot|\bevals?\b'
-    target: { base_url: http://127.0.0.1:8080, org: firsthire, table: targets }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: firsthire, table: targets }

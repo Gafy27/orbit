@@ -38,7 +38,7 @@ const job = (source: string, batch = 1000): Job => {
   const file = join(dir, 'orbit.config.yaml');
   writeFileSync(
     file,
-    `jobs:\n  - name: orders\n    source: { type: postgres, ${source} }\n    target: { base_url: http://127.0.0.1:1, org: a, table: t }\n    batch_size: ${batch}\n`,
+    `jobs:\n  - name: orders\n    source: { type: postgres, ${source} }\n    target: { type: cosmos, base_url: http://127.0.0.1:1, org: a, table: t }\n    batch_size: ${batch}\n`,
   );
   const [first] = loadConfig(file).jobs;
   if (!first) throw new Error('no job in the test config');
@@ -264,7 +264,7 @@ describe('postgres through the CLI', { skip: dsn ? false : 'set ORBIT_TEST_PG_DS
   const cli = (table: string, url: string, argv: string[]) => {
     writeFileSync(
       join(dir, 'cli.yaml'),
-      `jobs:\n  - name: orders\n    source: { type: postgres, table: ${table}, watermark: updated_at, key: [id], lag_seconds: 0 }\n    target: { base_url: ${base}, org: a, table: t }\n`,
+      `jobs:\n  - name: orders\n    source: { type: postgres, table: ${table}, watermark: updated_at, key: [id], lag_seconds: 0 }\n    target: { type: cosmos, base_url: ${base}, org: a, table: t }\n`,
     );
     events = [];
     const env = { ORBIT_CONFIG: join(dir, 'cli.yaml'), ORBIT_STATE_DIR: join(dir, 'state'), SOURCE_DATABASE_URL: url };

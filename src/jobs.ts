@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { resolveCatalog } from './contract.ts';
 import type { Env, Job } from './config.ts';
-import { cosmosClient, planRequests, replayUnsafe, type Describe, type RetryInput, type RetryNotice, type Sent } from './cosmos.ts';
+import type { Destination, DestinationOpts, Plan, RetryNotice, Sent, Table } from './destination.ts';
 import { OrbitError, toOrbitError } from './error.ts';
 import { rowMapper } from './mapping.ts';
 import { rejectLog, type Reject } from './rejects.ts';
-import { readsStrings } from './sources/s3.ts';
-import type { Batch, Item, Json, Source } from './source.ts';
+import type { Batch, Json, Payload, Source, SourceOpts } from './source.ts';
 import { loadCursor, resetState, saveCursor, withLock } from './state.ts';
 
 export type Log = (event: Record<string, unknown>) => void;
@@ -15,9 +15,12 @@ export interface Ctx {
   env: Env;
   log: Log;
   stateDir: string;
-  openSource: (job: Job, env: Env) => Source;
+  openSource: (job: Job, env: Env, opts: SourceOpts) => Source;
+  // The source seams (P6.6): where grants are kept and which credentials the config names. Absent: none are named.
+  sourceOpts?: SourceOpts;
+  openDestination: (job: Job, env: Env, opts: DestinationOpts) => Destination;
   fetch?: typeof fetch;
-  retry?: RetryInput;
+  retry?: DestinationOpts['retry'];
 }
 
 export interface RunOpts {
@@ -50,7 +53,6 @@ const summary = counts.extend({
 });
 
 const EXAMPLES = 5; // rejected rows a dry run shows
-const DRY_RUN_NOTE = 'Cosmos may still reject rows (constraints, keys, server-side validation). This previews the mapping; it is not a write test.';
 
 interface Run {
   id: string;
@@ -68,13 +70,19 @@ const failed = (ctx: Ctx, job: Job, e: unknown, extra: Record<string, unknown> =
   return err;
 };
 
-const client = (job: Job, ctx: Ctx, onRetry?: (n: RetryNotice) => void) =>
-  cosmosClient(job.target, ctx.env, { fetch: ctx.fetch, retry: ctx.retry, onRetry });
+// The destination a job names, opened with the run's seams. `onRetry` feeds the run's retry counter. The one collection a
+// run takes may name its own target (P7.2 D4): a Cosmos table or a Rift prefix.
+const destination = (job: Job, ctx: Ctx, onRetry?: (n: RetryNotice) => void): Destination =>
+  ctx.openDestination(job, ctx.env, { fetch: ctx.fetch, retry: ctx.retry, onRetry, collection_target: job.collections?.[0]?.target });
+
+// The source a job names, opened with the run's seams.
+const sourceOf = (job: Job, ctx: Ctx): Source =>
+  ctx.openSource(job, ctx.env, ctx.sourceOpts ?? { stateDir: ctx.stateDir, credentials: {} });
 
 // Tag anything the source throws, so the log says "source" and not "internal".
-async function* fromSource(source: Source, cursor: Json | null, dryRun: boolean): AsyncGenerator<Batch> {
+async function* fromSource(source: Source, cursor: Json | null, dryRun: boolean, batchRows: number): AsyncGenerator<Batch> {
   try {
-    yield* source.batches(cursor, { dryRun });
+    yield* source.batches(cursor, { dryRun, batch_rows: batchRows });
   } catch (e) {
     throw e instanceof OrbitError ? e : new OrbitError('source', e instanceof Error ? e.message : String(e), { cause: e });
   }
@@ -87,70 +95,79 @@ const refAt = (refs: string[], i: number | undefined): string => {
   return ref;
 };
 
-type Sink = (d: Describe, items: Item[]) => Promise<Sent>;
-interface Planned {
-  rows: number;
-  bytes: number;
-  fields: string[];
-}
-
-// A dry run's sink: plans the requests a real run would send, and sends none (P3.1 D2).
-const previewSink =
-  (maxBytes: number, planned: Planned[]): Sink =>
-  async (d, items) => {
-    planned.splice(0);
-    const plan = planRequests(d, items, maxBytes);
-    for (const req of plan.requests) {
-      planned.push({
-        rows: req.length,
-        bytes: Buffer.byteLength(JSON.stringify(req.map((i) => i.row))),
-        fields: Object.keys(req[0]?.row ?? {}).sort(),
-      });
-    }
-    return { sent: 0, key_exists: 0, rejected: plan.rejected };
-  };
-
-// Why the table cannot take this job's records, or null: replay-safe (P1.2 D1), then the source's own rule (P4.2).
-const tableProblem = (source: Source, d: Describe): string | null => replayUnsafe(d) ?? source.tableProblem?.(d) ?? null;
+// P7.2 D1, D4, D5. The job's configured catalog, resolved against the source's catalog and the destination's
+// declaration. A problem is a configuration error (exit 2): the job names a pairing that cannot work, whatever the data
+// holds. A run takes one collection until multi-collection runs are built; the check says so.
+const resolveJob = (job: Job, source: Source, t: Table) => {
+  const resolved = resolveCatalog(job.collections, source.catalog(), t.declaration);
+  const problems = [...resolved.problems];
+  if ((job.collections?.length ?? 0) > 1) problems.push('a run takes one collection for now; list one collection per job');
+  return { ...resolved, problems };
+};
 
 const rejectsError = (job: Job, rejected: number, file?: string) =>
   new OrbitError('rejects', `${rejected} row(s) rejected (max_rejects_per_run: ${job.max_rejects_per_run})`, {
     details: { rejected, max_rejects_per_run: job.max_rejects_per_run, ...(file !== undefined && { rejects_file: file }) },
   });
 
-// The one batch loop, shared by `run` and `run --dry-run` (P3.1 D2). Only the sink and the writes differ.
+// What a dry run shows of one request it would send (P3.1 D2): rows or file changes, body bytes, and the fields it carries.
+const bodyOf = (p: Payload): Record<string, unknown> => ('row' in p ? p.row : p.change);
+const previewRequest = (req: Payload[]) => ({
+  rows: req.length,
+  bytes: Buffer.byteLength(JSON.stringify(req.map(bodyOf))),
+  fields: Object.keys(req[0] ? bodyOf(req[0]) : {}).sort(),
+});
+// The connector's own detail for request i (P7.4 D3) is added after the core's, so it can state the exact bytes.
+const previewOf = (plan: Plan) => plan.requests.map((req, i) => ({ ...previewRequest(req), ...plan.details?.[i] }));
+
+// The one batch loop, shared by `run` and `run --dry-run` (P3.1 D2). Only the send and the writes differ.
 async function drain(job: Job, ctx: Ctx, run: Run, dry: boolean): Promise<void> {
   run.cursor = loadCursor(ctx.stateDir, job.name);
-  const cosmos = client(job, ctx, (n) => {
+  const dest = destination(job, ctx, (n) => {
     run.counts.retries++;
     ctx.log({ event: 'retry', job: job.name, run_id: run.id, ...n });
   });
-  const source = ctx.openSource(job, ctx.env);
+  const source = sourceOf(job, ctx);
   run.stats = () => source.stats?.() ?? {};
-  const described = await cosmos.describe();
-  const unsafe = tableProblem(source, described);
-  if (unsafe) throw new OrbitError('cosmos', unsafe);
+  const table = await dest.describe();
+  const contract = resolveJob(job, source, table);
+  for (const message of contract.warnings) ctx.log({ event: 'warning', job: job.name, message });
+  if (contract.problems.length) throw new OrbitError('config', contract.problems.join('; '));
+  const [collection] = contract.collections; // a run takes one collection (resolveJob enforces it)
+  if (!collection) throw new OrbitError('internal', 'no collection resolved for this run');
+  const unsafe = source.tableProblem?.(table);
+  if (unsafe) throw new OrbitError('destination', unsafe);
 
-  const mapper = rowMapper(described, { rename: job.mapping, typed: job.source.type === 's3' && readsStrings(job.source) });
+  const mapper = rowMapper(table, { rename: job.mapping, typed: source.valuesAreStrings ?? false });
   const rejects = rejectLog(ctx.stateDir, job.name, run.id);
-  const planned: Planned[] = [];
-  const sink: Sink = dry ? previewSink(job.target.max_body_bytes, planned) : (d, items) => cosmos.send(d, items);
   const overBudget = () => run.counts.rows_rejected > job.max_rejects_per_run;
 
   try {
-    for await (const batch of fromSource(source, run.cursor, dry)) {
-      run.counts.rows_read += batch.rows.length;
+    for await (const batch of fromSource(source, run.cursor, dry, table.max_batch.rows)) {
+      run.counts.rows_read += batch.rows.length + (batch.files?.length ?? 0);
       if (batch.lag_seconds !== undefined) run.lag_seconds = batch.lag_seconds;
 
-      const mapped = mapper.map(batch.rows);
-      const items: Item[] = mapped.rows.map((row, k) => ({ row, source_ref: refAt(batch.refs, mapped.index[k]) }));
-      const sent = await sink(described, items);
+      // A file batch (P6.1 D5) has no rows to map: its changes go to the sink as they are.
+      const mapped = mapper.map(batch.files === undefined ? batch.rows : []);
+      const items: Payload[] = batch.files ?? mapped.rows.map((row, k) => ({ row, source_ref: refAt(batch.refs, mapped.index[k]) }));
+      const fromSourceRejects = batch.rejected ?? [];
+      // A dry run plans the requests and sends none (P3.1 D2); a real run sends them and reads what was acknowledged.
+      const plan = dry ? dest.plan(table, items, collection.destination_sync_mode) : undefined;
+      const sent: Sent = plan
+        ? { sent: 0, key_exists: 0, rejected: plan.rejected }
+        : await dest.send(table, items, {
+            sync_mode: collection.destination_sync_mode,
+            cursor_after: batch.cursorAfter,
+            // The rows this batch may still reject before the run fails (P3.1 D3): the cap less what is already rejected.
+            reject_room: job.max_rejects_per_run - run.counts.rows_rejected - mapped.rejected.length - fromSourceRejects.length,
+          });
       const rejected: Reject[] = [
         ...mapped.rejected.map((r) => ({
           source_ref: refAt(batch.refs, r.batch_index),
           reason: r.reason,
           ...(r.field !== undefined && { hint: `column ${r.field}` }),
         })),
+        ...fromSourceRejects,
         ...sent.rejected,
       ];
 
@@ -159,16 +176,16 @@ async function drain(job: Job, ctx: Ctx, run: Run, dry: boolean): Promise<void> 
       run.counts.rows_rejected += rejected.length;
       if (!dry) rejects.append(rejected); // recorded even when this batch is the one that stops the run
 
-      if (dry) {
+      if (plan) {
         ctx.log({
           event: 'dry_run',
           job: job.name,
           run_id: run.id,
           rows_read: batch.rows.length,
           rows_rejected: rejected.length,
-          requests: planned,
+          requests: previewOf(plan),
           rejected: rejected.slice(0, EXAMPLES),
-          note: DRY_RUN_NOTE,
+          note: dest.note,
         });
         break; // a dry run previews the first batch only
       }
@@ -223,22 +240,39 @@ export async function runJob(job: Job, ctx: Ctx, opts: RunOpts = {}): Promise<nu
 
 export async function checkJob(job: Job, ctx: Ctx): Promise<number> {
   try {
-    const source = ctx.openSource(job, ctx.env);
+    const source = sourceOf(job, ctx);
     const sourceReason = (await source.check?.()) ?? null;
-    const d = await client(job, ctx).describe();
-    const reason = sourceReason ?? tableProblem(source, d);
+    const dest = destination(job, ctx);
+    const t = await dest.describe();
+    // The contract problems come first: they are configuration errors (exit 2); the others exit 1.
+    const contract = resolveJob(job, source, t);
+    const reason = contract.problems.length ? contract.problems.join('; ') : (sourceReason ?? source.tableProblem?.(t) ?? null);
+    for (const message of contract.warnings) ctx.log({ event: 'warning', job: job.name, message });
     ctx.log({
       event: 'check',
       job: job.name,
-      kind: d.kind,
-      write_mode: d.write_mode,
-      key: d.key,
-      schema_revision: d.schema_revision,
+      key: t.key,
+      ...dest.summary(t),
+      declaration: t.declaration, // P7.2 D3: what the destination accepts and offers, printed for the operator
+      max_batch: t.max_batch,
+      collections: contract.collections, // P7.2 D4: the configured catalog as it will run
       supported: reason === null,
       ...(reason && { reason }),
       ...source.estimate?.(), // P4.3 D4: the worst-case spend, when the source can name one
     });
-    return reason ? 1 : 0;
+    return contract.problems.length ? 2 : reason ? 1 : 0;
+  } catch (e) {
+    return failed(ctx, job, e).exit;
+  }
+}
+
+// P7.2 D1: `orbit discover` prints the collections the source offers. It reads the job's own configuration only; it
+// writes nothing, moves no checkpoint and sends no request to the source.
+export async function discoverJob(job: Job, ctx: Ctx): Promise<number> {
+  try {
+    const source = sourceOf(job, ctx);
+    ctx.log({ event: 'catalog', job: job.name, collections: source.catalog() });
+    return 0;
   } catch (e) {
     return failed(ctx, job, e).exit;
   }

@@ -123,7 +123,7 @@ describe('firecrawl settings (D1, D2, D4, D7)', () => {
           'jobs:',
           '  - name: docs_site',
           '    source: { type: api, connector: firecrawl, token_env: FIRECRAWL_KEY, settings: { mode: crawl, url: "https://docs.test" } }',
-          '    target: { base_url: "http://127.0.0.1:8080", org: rift, table: pages }',
+          '    target: { type: cosmos, base_url: "http://127.0.0.1:8080", org: rift, table: pages }',
           '',
         ].join('\n'),
       );

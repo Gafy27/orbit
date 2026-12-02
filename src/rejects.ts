@@ -7,7 +7,7 @@ import { OrbitError } from './error.ts';
 export const rejectLine = z.strictObject({
   source_ref: z.string().min(1),
   reason: z.string().min(1),
-  cosmos_code: z.string().optional(),
+  code: z.string().optional(), // the destination's own code for a refusal, if it gave one
   hint: z.string().optional(),
 });
 export type Reject = z.infer<typeof rejectLine>;

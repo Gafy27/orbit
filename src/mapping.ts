@@ -1,9 +1,9 @@
 import { z } from 'zod';
-import type { Describe } from './cosmos.ts';
+import type { Table } from './destination.ts';
 import type { Row } from './source.ts';
 
-// P2.3. A pure function of the row and the run's /describe: rename, drop fields the table does not have,
-// type CSV strings, check the key. Cosmos owns the rest of type validation.
+// P2.3. A pure function of the row and the run's table (as the destination describes it): rename, drop fields the table
+// does not have, type CSV strings, check the key. The destination owns the rest of type validation.
 
 export interface Rejection {
   batch_index: number;
@@ -37,14 +37,15 @@ const parsers: Record<Kind, z.ZodType> = {
 // An empty CSV cell is null, whatever the column type.
 const cell = (type: string) => z.union([z.literal('').transform(() => null), parsers[kindOf(type)]]);
 
+// Without columns (P7.4 D5) nothing is dropped and nothing is typed: the source's values go out as the source made them.
 export function rowMapper(
-  d: Pick<Describe, 'key' | 'columns'>,
+  d: Pick<Table, 'key' | 'columns'>,
   opts: { rename?: Record<string, string>; typed: boolean },
 ): Mapper {
-  const columns = new Set(d.columns.map((c) => c.name));
+  const columns = d.columns && new Set(d.columns.map((c) => c.name));
   const rename = new Map(Object.entries(opts.rename ?? {}));
   // Optional, so a field the source did not send stays absent: rows are never padded with null (D3).
-  const typed = z.object(Object.fromEntries(d.columns.map((c) => [c.name, cell(c.type).optional()])));
+  const typed = d.columns && z.object(Object.fromEntries(d.columns.map((c) => [c.name, cell(c.type).optional()])));
   const dropped = new Set<string>();
 
   return {
@@ -56,12 +57,12 @@ export function rowMapper(
         const kept: Row = {};
         for (const [field, value] of Object.entries(raw)) {
           const name = rename.get(field) ?? field;
-          if (columns.has(name)) kept[name] = value;
+          if (!columns || columns.has(name)) kept[name] = value;
           else dropped.add(field);
         }
 
         let row: Row = kept;
-        if (opts.typed) {
+        if (opts.typed && typed) {
           const parsed = typed.safeParse(kept);
           if (!parsed.success) {
             rejected.push({ batch_index, reason: 'bad_value', field: String(parsed.error.issues[0]?.path[0]) });

@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { z } from 'zod';
 import type { Job } from '../src/config.ts';
-import type { Describe } from '../src/cosmos.ts';
+import type { Describe } from '../src/destinations/cosmos.ts';
+import { openDestination, type Table } from '../src/destination.ts';
 import type { Connector, Step } from '../src/connector.ts';
 import { checkJob, runJob, type Ctx } from '../src/jobs.ts';
 import { flatten } from '../src/records.ts';
@@ -40,7 +41,7 @@ async function collect(source: ReturnType<typeof open>): Promise<Batch[]> {
   return out;
 }
 
-// A /describe answer, as the mapper sees it after parsing.
+// A /describe answer, as Cosmos sends it on the wire.
 const table = (over: Partial<Describe> = {}): Describe =>
   ({
     kind: 'operational',
@@ -51,6 +52,14 @@ const table = (over: Partial<Describe> = {}): Describe =>
     limits: {},
     ...over,
   }) as Describe;
+
+// The table the core sees: the key and columns, with the declaration an upsert table makes (P7.2 D3, D7).
+const seen = (d: Describe): Table => ({
+  key: d.key,
+  columns: d.columns,
+  declaration: { accepts: ['records'], sync_modes: ['append_dedup'] },
+  max_batch: { rows: 1000, bytes: 1_000_000 },
+});
 
 describe('records are flat (P4.2 D3)', () => {
   it('a scalar or an array of scalars is flat; objects, nested arrays and undefined are not', () => {
@@ -81,36 +90,34 @@ describe('records are flat (P4.2 D3)', () => {
 
 describe('the table must suit the source (P4.2 D2, D4, D8)', () => {
   it('an upsert table keyed by the connector key, with every mapped column, is accepted', () => {
-    assert.equal(open(fake([]), { src: 'title' }).tableProblem?.(table()) ?? null, null);
+    assert.equal(open(fake([]), { src: 'title' }).tableProblem?.(seen(table())) ?? null, null);
   });
 
-  it('an append-only table is refused: an API source writes only upsert tables (D4)', () => {
-    const reason = open(fake([])).tableProblem?.(table({ write_mode: 'append_only' }));
-    assert.match(reason ?? '', /upsert tables/);
-  });
-
-  it('a keyed lake table is refused too, because it is not upsert (D4)', () => {
-    const reason = open(fake([])).tableProblem?.(table({ kind: 'lake', write_mode: 'append_only' }));
-    assert.match(reason ?? '', /upsert tables/);
+  // The connector is the one collection; its key is the connector's, and its cursor is its own state (P7.2 D1).
+  it('an API source offers its connector as one incremental collection, keyed by the connector (P7.2 D1)', () => {
+    assert.deepEqual(open(fake([])).catalog(), [
+      { name: 'fake', nature: 'records', sync_modes: ['incremental'], source_defined_cursor: true, default_primary_key: ['id'] },
+    ]);
   });
 
   it('a table key that is not the connector key is refused, and both keys are named (D2)', () => {
-    const reason = open(fake([])).tableProblem?.(table({ key: ['sku'] }));
+    const reason = open(fake([])).tableProblem?.(seen(table({ key: ['sku'] })));
     assert.match(reason ?? '', /\[sku\].*\[id\]/s);
   });
 
   it('a composite key matches whatever the order of its columns', () => {
     const source = open(fake([], ['a', 'b']));
-    assert.equal(source.tableProblem?.(table({ key: ['b', 'a'], columns: [{ name: 'a', type: 'text' }, { name: 'b', type: 'text' }] })) ?? null, null);
+    const t = seen(table({ key: ['b', 'a'], columns: [{ name: 'a', type: 'text' }, { name: 'b', type: 'text' }] }));
+    assert.equal(source.tableProblem?.(t) ?? null, null);
   });
 
   it('a mapped column the table does not have is named and refused (D8)', () => {
-    const reason = open(fake([]), { customer_name: 'customer' }).tableProblem?.(table());
+    const reason = open(fake([]), { customer_name: 'customer' }).tableProblem?.(seen(table()));
     assert.match(reason ?? '', /customer/);
   });
 
   it('a table column the job does not map is fine (D8 covers mapped columns only)', () => {
-    assert.equal(open(fake([]), { src: 'title' }).tableProblem?.(table()) ?? null, null);
+    assert.equal(open(fake([]), { src: 'title' }).tableProblem?.(seen(table())) ?? null, null);
   });
 });
 
@@ -124,7 +131,7 @@ describe('the table rule is read by orbit check and by run start (P4.2 D4)', () 
     ({
       name: 'pages',
       source: cfg,
-      target: { base_url: 'http://cosmos.test', org: 'acme', table: 'pages', max_body_bytes: 1_000_000 },
+      target: { type: 'cosmos', base_url: 'http://cosmos.test', org: 'acme', table: 'pages', max_body_bytes: 1_000_000 },
       max_rejects_per_run: 0,
     }) as unknown as Job;
 
@@ -141,18 +148,19 @@ describe('the table rule is read by orbit check and by run start (P4.2 D4)', () 
       log: (e) => void events.push(e),
       stateDir: dir,
       openSource: (j) => apiSource(j, cfg, env, { connector, fetch: okFetch, ...noSleep }),
+      openDestination,
       fetch: cosmos,
       retry: { base_ms: 1, cap_ms: 5 },
     };
     return { ctx, events, posts };
   };
 
-  it('orbit check refuses a keyed lake table that is not upsert, with the rule that failed, and exits 1 (D4 is stricter than P1.2 D1)', async () => {
+  // P7.2 D3 defines append_dedup as an upsert or an idempotent write, so a keyed lake is accepted. That supersedes the
+  // upsert-only rule of P4.2 D4: the sink's sync modes are the only gate now.
+  it('orbit check accepts a keyed lake table for an API source: its repeated write is idempotent (P7.2 D3; supersedes P4.2 D4)', async () => {
     const { ctx, events } = context(table({ kind: 'lake', write_mode: 'append_only' }));
-    assert.equal(await checkJob(jobFor(), ctx), 1);
-    const check = events.find((e) => e.event === 'check');
-    assert.equal(check?.supported, false);
-    assert.match(String(check?.reason), /upsert tables/);
+    assert.equal(await checkJob(jobFor(), ctx), 0);
+    assert.equal(events.find((e) => e.event === 'check')?.supported, true);
   });
 
   it('orbit check accepts an upsert table keyed by the connector key', async () => {
@@ -161,10 +169,9 @@ describe('the table rule is read by orbit check and by run start (P4.2 D4)', () 
     assert.equal(events.find((e) => e.event === 'check')?.supported, true);
   });
 
-  it('a run against a keyed lake table that is not upsert fails at start, before any POST', async () => {
-    const { ctx, events, posts } = context(table({ kind: 'lake', write_mode: 'append_only' }));
-    assert.equal(await runJob(jobFor(), ctx), 1);
-    assert.equal(posts.length, 0);
-    assert.equal(events.findLast((e) => e.event === 'failed')?.where, 'cosmos');
+  it('a run against a keyed lake table is not refused at start: no configuration error (P7.2 D3)', async () => {
+    const { ctx, events } = context(table({ kind: 'lake', write_mode: 'append_only' }));
+    await runJob(jobFor(), ctx);
+    assert.notEqual(events.findLast((e) => e.event === 'failed')?.where, 'config');
   });
 });

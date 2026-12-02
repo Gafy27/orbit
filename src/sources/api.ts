@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { apiClient, type ClientOpts } from './api_client.ts';
 import type { Env, Job } from '../config.ts';
-import type { Describe } from '../cosmos.ts';
+import { sourceCollection } from '../contract.ts';
+import type { Table } from '../destination.ts';
 import { apiError, keyOf, type Answer, type Connector, type Step } from '../connector.ts';
 import { CONNECTORS } from '../connectors.ts';
 import { OrbitError } from '../error.ts';
+import { envName, name } from '../schema.ts';
 import { flatten } from '../records.ts';
 import { storedCursor } from '../state.ts';
 import type { Batch, Json, Source } from '../source.ts';
@@ -12,6 +14,26 @@ import type { Batch, Json, Source } from '../source.ts';
 // P4.1. One connector drives the loop; this file owns the checkpoint rules (D4, D7) and nothing API-specific.
 // The stored cursor is { v: connector version, s: connector state }. A cursor with another version starts over (D4).
 const cursorShape = z.object({ v: z.number().int(), s: z.json() });
+
+// An HTTP API (P4.1). `connector` names a registry entry; its `settings` are checked against that connector's own
+// schema here, so the config and the core never list a connector.
+export const apiSettings = z
+  .strictObject({
+    type: z.literal('api'),
+    connector: name,
+    token_env: envName, // the bearer token's variable; the same `*_env` rule as every other secret (D3)
+    settings: z.record(z.string(), z.unknown()).default({}),
+  })
+  .superRefine((j, ctx) => {
+    const impl = CONNECTORS[j.connector];
+    if (!impl) {
+      const known = Object.keys(CONNECTORS).join(', ') || 'none yet';
+      ctx.addIssue({ code: 'custom', message: `unknown connector '${j.connector}' (known: ${known})`, path: ['connector'] });
+      return;
+    }
+    const parsed = impl.settings.safeParse(j.settings);
+    if (!parsed.success) ctx.addIssue({ code: 'custom', message: z.prettifyError(parsed.error), path: ['settings'] });
+  });
 
 export type ApiConfig = Extract<Job['source'], { type: 'api' }>;
 
@@ -23,6 +45,11 @@ export type ApiSource = Source & { stats(): Record<string, number> };
 
 // Two keys name the same columns, in any order.
 const sameKey = (a: readonly string[], b: readonly string[]) => [...a].sort().join('\0') === [...b].sort().join('\0');
+
+// The registry's entry: opened with its defaults. The source's own test seams (ApiSourceOpts) are not the shared ones.
+export function apiOpen(job: Job, cfg: ApiConfig, env: Env): ApiSource {
+  return apiSource(job, cfg, env);
+}
 
 export function apiSource(job: Job, cfg: ApiConfig, env: Env, opts: ApiSourceOpts = {}): ApiSource {
   const connector = opts.connector ?? CONNECTORS[cfg.connector];
@@ -46,7 +73,6 @@ export function apiSource(job: Job, cfg: ApiConfig, env: Env, opts: ApiSourceOpt
   const key = keyOf(connector, settings.data);
   const tableShape = z
     .looseObject({
-      write_mode: z.literal('upsert', { error: 'an API source writes only upsert tables (P4.2 D4)' }),
       key: z.array(z.string()),
       columns: z.array(z.looseObject({ name: z.string() })),
     })
@@ -86,6 +112,16 @@ export function apiSource(job: Job, cfg: ApiConfig, env: Env, opts: ApiSourceOpt
   };
 
   return {
+    // P7.2 D1: the connector is the one collection this source offers. Its cursor is the connector's own state, and its
+    // key is the connector's key for these settings (P4.2 D2). Only upsert tables take it: the sink's sync modes say so (P7.2 D7).
+    catalog: () => [
+      sourceCollection.parse({
+        name: cfg.connector,
+        sync_modes: ['incremental'],
+        source_defined_cursor: true,
+        default_primary_key: keyOf(connector, settings.data),
+      }),
+    ],
     async *batches(after, { dryRun = false } = {}) {
       let state = resume(after);
       for (;;) {
@@ -131,9 +167,9 @@ export function apiSource(job: Job, cfg: ApiConfig, env: Env, opts: ApiSourceOpt
       return null;
     },
 
-    // P4.2 D2, D4, D8: the table must be upsert, keyed by the connector's key, and hold every mapped column.
-    tableProblem(d: Describe) {
-      const parsed = tableShape.safeParse(d);
+    // P4.2 D2, D8: the table must be keyed by the connector's key and hold every mapped column.
+    tableProblem(t: Table) {
+      const parsed = tableShape.safeParse(t);
       return parsed.success ? null : z.prettifyError(parsed.error);
     },
 

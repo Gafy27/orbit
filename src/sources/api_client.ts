@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { parseRetryAfter } from '../cosmos.ts';
+import { parseRetryAfter } from '../http.ts';
 import { apiError, type Answer, type Connector, type FailureClass, type Request } from '../connector.ts';
 import { safeJson } from '../error.ts';
 

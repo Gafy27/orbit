@@ -2,9 +2,13 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rm
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { SERVE_NAME, type Job } from './config.ts';
+import type { Job } from './config.ts';
 import { OrbitError, safeJson } from './error.ts';
 import type { Json } from './source.ts';
+
+// The job name that the serve process lock takes: `<state_dir>/serve.lock` (P5.1 D3). No job may use it. It lives here,
+// with the lock, so the config can import it without a cycle through the connectors.
+export const SERVE_NAME = 'serve';
 
 // On-disk shapes (P1.3 D1, D3). A state file that does not match is corrupt; a lock that does not match counts as held.
 const stateFile = z.object({ cursor: z.json(), updated_at: z.string() });

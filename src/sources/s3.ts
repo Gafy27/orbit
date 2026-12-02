@@ -4,13 +4,35 @@ import { createInterface } from 'node:readline';
 import { pipeline, Readable } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { z } from 'zod';
-import type { Format, Job, S3Config } from '../config.ts';
+import type { Job, S3Config } from '../config.ts';
+import { sourceCollection } from '../contract.ts';
 import { OrbitError, safeJson } from '../error.ts';
+import { httpUrl, name } from '../schema.ts';
 import { storedCursor } from '../state.ts';
 import type { Json, Row, Source } from '../source.ts';
 
 // P2.2. Each run lists the whole prefix, then reads every object whose key+ETag is not in `done`,
 // in key order, one object at a time. The cursor is { done: {key: etag}, current: {key, etag, records} | null }.
+
+// The single list of formats: the reader table below is keyed by it, so adding one is a type error until it has a reader.
+const formats = ['jsonl', 'csv'] as const;
+export type Format = (typeof formats)[number];
+
+export const s3Settings = z
+  .strictObject({
+    type: z.literal('s3'),
+    bucket: name,
+    prefix: z.string().default(''),
+    format: z.enum(formats),
+    delimiter: z.string().length(1).optional(), // csv only; default ','
+    region: name.optional(), // default: the SDK's own chain (AWS_REGION, profile)
+    endpoint: httpUrl.optional(), // MinIO, R2
+    force_path_style: z.boolean().optional(),
+  })
+  .refine((s) => s.format === 'csv' || s.delimiter === undefined, {
+    message: 'delimiter applies to format csv only',
+    path: ['delimiter'],
+  });
 
 // Records in file order. `null` is a record that is not a JSON object (JSONL): rejected, but still counted.
 type Records = AsyncIterable<Row | null>;
@@ -34,8 +56,6 @@ const readers = {
   jsonl: { extensions: ['.jsonl', '.ndjson'], strings: false, records: (input) => jsonlRecords(input) },
   csv: { extensions: ['.csv'], strings: true, records: (input, cfg) => csvRecords(input, cfg.delimiter ?? ',') },
 } satisfies Record<Format, Reader>;
-
-export const readsStrings = (cfg: S3Config): boolean => readers[cfg.format].strings;
 
 const GZ = '.gz';
 // The format a key belongs to, if any. The `.gz` suffix is optional on every format (D1).
@@ -106,6 +126,9 @@ export function s3Source(job: Job, cfg: S3Config): Source {
   }
 
   return {
+    valuesAreStrings: readers[cfg.format].strings, // CSV: the mapper types the values from the table (P2.3 D2)
+    // P7.2 D1: the configured prefix is the one collection. It is incremental by the files already read (source-defined).
+    catalog: () => [sourceCollection.parse({ name: `${cfg.bucket}/${cfg.prefix}`, sync_modes: ['incremental'], source_defined_cursor: true })],
     async *batches(after) {
       const s3 = newClient();
       try {

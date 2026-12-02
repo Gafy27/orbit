@@ -23,7 +23,7 @@ export const realClock: Clock = {
   },
 };
 
-// Spreads the first due runs after start, so they do not all reach Cosmos at once (P5.1 D6).
+// Spreads the first due runs after start, so they do not all reach a destination at once (P5.1 D6).
 const FIRST_RUN_JITTER_MS = 30_000;
 
 export interface ServeOpts {

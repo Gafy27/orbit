@@ -1,10 +1,6 @@
 import { Cron } from 'croner';
 import type { Cadence, Job } from './config.ts';
-
-// The shortest gap a source allows between runs, in seconds (P5.1 D7). Keyed by source type, so a new source is a
-// type error until it has a floor. The Notion and Firecrawl floors arrive with those sources (P4.3, P4.4); until
-// then `api` floors at 1s, the same as every source today (the connector's pace_ms is not a schedule floor).
-const FLOOR_SECONDS: Record<Job['source']['type'], number> = { postgres: 1, s3: 1, api: 1 };
+import { SOURCES } from './source.ts';
 
 // Cron ticks sampled to find the shortest gap. Ordinary expressions repeat well within this many ticks.
 const SAMPLE_TICKS = 200;
@@ -48,7 +44,7 @@ export function floorWarnings(jobs: Job[], timezone: string, now = new Date()): 
   return jobs.flatMap((job) => {
     if (job.cadence === null) return [];
     const gap = shortestGapSeconds(job.cadence, timezone, now);
-    const floor = FLOOR_SECONDS[job.source.type];
+    const floor = SOURCES[job.source.type].floorSeconds; // each source declares its own floor (P5.1 D7)
     return gap < floor
       ? [{ job: job.name, message: `runs every ${gap}s, under the ${floor}s floor for source ${job.source.type}` }]
       : [];

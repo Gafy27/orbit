@@ -301,7 +301,7 @@ describe('api source: config and settings (D1, D2)', () => {
     return { dir, path: join(dir, 'c.yaml') };
   };
   const yaml = (settings: string, connector = 'fake') =>
-    `jobs:\n  - name: pages\n    source: { type: api, connector: ${connector}, token_env: TOKEN, settings: ${settings} }\n    target: { base_url: http://127.0.0.1:1, org: o, table: t }\n`;
+    `jobs:\n  - name: pages\n    source: { type: api, connector: ${connector}, token_env: TOKEN, settings: ${settings} }\n    target: { type: cosmos, base_url: http://127.0.0.1:1, org: o, table: t }\n`;
 
   it('rejects an unknown connector name, with exit code 2', () => {
     const { dir, path } = write(yaml('{}', 'nope'));

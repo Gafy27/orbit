@@ -1,6 +1,6 @@
 # Orbit phases (plan)
 
-Status: **DRAFT** (Phases 1–3 pass 2, roasted 2026-11-27; Phase 4 pass 1, 2026-12-01; Phase 5 pass 1, 2026-12-01; Phase 6 pass 2, 2026-12-01). Design only: no `_PROGRAM.md` siblings, no `_TICKETS.md` (Gabriel, chat t418u, t423u). One row per phase. New phases start from [`_template/`](_template/). Status flow per subphase: `draft` → `BINDING` (Gabriel's yes) → program → tickets → `landed`.
+Status: **DRAFT** (Phases 1–3 pass 2, roasted 2026-11-27; Phase 4 pass 1, 2026-12-01; Phase 5 pass 1, 2026-12-01; Phase 6 pass 2, 2026-12-01; Phase 7 pass 3, 2026-12-01, Q8 resolved, catalog of collections). Design only: no `_PROGRAM.md` siblings, no `_TICKETS.md` (Gabriel, chat t418u, t423u). One row per phase. New phases start from [`_template/`](_template/). Status flow per subphase: `draft` → `BINDING` (Gabriel's yes) → program → tickets → `landed`.
 
 | Phase | Objective | Status |
 |-------|-----------|--------|
@@ -10,6 +10,7 @@ Status: **DRAFT** (Phases 1–3 pass 2, roasted 2026-11-27; Phase 4 pass 1, 2026
 | [Phase 4: API sources (Firecrawl and Notion)](phase-4/README.md) | One job pulls records from an external HTTP API, first Firecrawl and Notion, and upserts them into a Cosmos table, resumes after a crash without repeating paid work where the API allows it, and sends only changed data where the API can filter. | designing, DRAFT pass 1 (2026-12-01), not reviewed |
 | [Phase 5: Persistent service](phase-5/README.md) | `orbit serve` runs as a long-running Node process that starts every scheduled job on its own interval or cron expression, keeps one run at a time per job, resumes from the existing checkpoints after a crash or a reboot, and can be observed through logs and a small HTTP surface, while `orbit run` remains available for one-off and cron use. | designing, DRAFT pass 1 (2026-12-01), not reviewed |
 | [Phase 6: Google Drive source and Rift sink](phase-6/README.md) | One job reads files from a Google Drive folder or shared drive, sends only new, changed, moved and removed files, and posts them as commits on a non-main branch of a Rift space, with the Drive cursor saved only after the Rift commit succeeded, under both `orbit run` and `orbit serve`. | designing, DRAFT pass 1 (2026-12-01), not reviewed |
+| [Phase 7: Generic core and connectors](phase-7/README.md) | The core is product-agnostic (source and sink seams, batches, a catalog of collections, checkpoint after ack, scheduling, token provider, failure classes, rejects, discover, run and serve); Cosmos, Rift, HTTP, Postgres, S3, Drive, Notion and Firecrawl are connectors; a generic HTTP sink posts records to any REST API. | designing, DRAFT pass 3 (2026-12-01), not reviewed |
 
 ## Subphases
 
@@ -35,6 +36,13 @@ Status: **DRAFT** (Phases 1–3 pass 2, roasted 2026-11-27; Phase 4 pass 1, 2026
 | P6.4 | [Rift sink](phase-6/PHASE6_P6.4_RIFT_SINK.md) | Non-main `agent/` branch, deterministic paths with collision rules, conditional writes, one commit per batch carrying the Drive cursor, identical-content tests, `keep` or `mirror` removals, the Rift key by reference only. | P6.1, P6.3 |
 | P6.5 | [Checkpoint ordering and run modes](phase-6/PHASE6_P6.5_CHECKPOINT_ORDERING_AND_RUN_MODES.md) | Cursor saved only after the Rift commit, a crash table, a commit-exists shortcut, same behaviour under `orbit run` and `orbit serve`. | P6.1, P6.3, P6.4, P5.1, P5.2 |
 | P6.6 | [OAuth token provider](phase-6/PHASE6_P6.6_OAUTH_TOKEN_PROVIDER.md) | A shared seam for access tokens, `orbit auth drive` with the loopback redirect, an encrypted token store, automatic refresh, one refresh at a time per credential, dead grants as class `auth`. Resolves P5.3 Q7 and P6 Q2. | P1.1, P1.3, P4.1, P5.2, P5.3 |
+| P7.1 | [Generic core](phase-7/PHASE7_P7.1_GENERIC_CORE.md) | The core is the seams, the batch model, the catalog of collections, checkpoint after ack, scheduling, the token provider, failure classes, rejects, discover, run and serve; it knows no product name. Amends P1.1, P1.3, P6.1, P6.6 by listing. | P1.1, P1.3, P3.1, P5.1, P6.1, P6.6 |
+| P7.2 | [Catalog, collections, and sync modes](phase-7/PHASE7_P7.2_CATALOG_AND_SYNC_MODES.md) | A source exposes a catalog of collections; `orbit discover` prints it; the job holds a configured catalog; Check validates both sides; state is per collection after ack. Amends P1.1, P1.3, P4.2, P6.1. | P7.1, P6.1, P1.3, P4.2 |
+| P7.3 | [Cosmos and Rift as adapters](phase-7/PHASE7_P7.3_COSMOS_AND_RIFT_ADAPTERS.md) | Cosmos and Rift are specialised sink connectors, not HTTP presets and not core; `/describe`, Prefer, per-row status and Rift commit-as-ack live in those connectors. Amends P1.2, P6.4, P6.5. | P7.1, P7.2, P1.2, P6.4, P6.5 |
+| P7.4 | [Generic HTTP sink connector](phase-7/PHASE7_P7.4_HTTP_CONNECTOR.md) | A sibling `http` destination: records, whole-request ack, Check and dry-run never write; file and multipart uploads out of scope. | P7.1, P7.2, P7.3 |
+| P7.5 | [HTTP endpoint and authentication](phase-7/PHASE7_P7.5_ENDPOINT_AND_AUTH.md) | URL, method, headers, path placeholders, HTTPS except loopback; auth kinds including OAuth through the token provider; secrets never in config. Amends P6.6 (client-credentials adapter). | P7.4, P6.6 |
+| P7.6 | [HTTP body, mapping, limits, idempotency](phase-7/PHASE7_P7.6_BODY_MAPPING_AND_IDEMPOTENCY.md) | json_array, per_record or ndjson; a mapping table, not a template language; per-destination caps; a configurable idempotency header derived from keys. | P7.4, P7.5, P1.2 |
+| P7.7 | [HTTP status, retry, rejects, checkpoint](phase-7/PHASE7_P7.7_STATUS_RETRY_AND_CHECKPOINT.md) | Default success 200, 201, 204; 202 opt-in; Retry-After; P3.1 rejects; no per-item parsing; cursor saved only after ack. | P7.4, P7.5, P7.6, P1.3, P3.1 |
 
 ## Dependency map
 
@@ -45,11 +53,13 @@ P1.1 ──► P1.2 ──► P1.3 ──► P2.1 ─┐
 
 Phase 4 follows Phase 3: P3.1 → P4.1 → P4.2, then P4.3 (Firecrawl) and P4.4 (Notion) in either order.
 
-Build order proposal: P1.1 → P1.2 → P1.3 → P2.1 → P2.3 (Postgres path end to end) → P2.2 → P3.1 → P4.1 → P4.2 → P4.4 (Notion, cheapest to probe) → P4.3 → P5.1 → P5.2 → P5.3 → P6.1 → P6.6 → P6.2 → P6.3 → P6.4 → P6.5.
+Build order proposal: P1.1 → P1.2 → P1.3 → P2.1 → P2.3 (Postgres path end to end) → P2.2 → P3.1 → P4.1 → P4.2 → P4.4 (Notion, cheapest to probe) → P4.3 → P5.1 → P5.2 → P5.3 → P6.1 → P6.6 → P6.2 → P6.3 → P6.4 → P6.5 → P7.1 → P7.2 → P7.3 → P7.4 → P7.5 → P7.6 → P7.7.
 
 Phase 5 follows the jobs it will run: P3.1 → P5.1 → P5.2 → P5.3. API sources in Phase 4 are optional at serve time; a Postgres-only serve can land without them.
 
 Phase 6 follows the pieces it reuses: P6.1 needs P1.1 to P1.3 and P3.1, P6.6 (the OAuth token provider) needs P1.1, P1.3, P4.1 and the Phase 5 observation rules, P6.2 and P6.3 need P6.1, P6.6 and the P4.1 client rules, P6.4 needs P6.1 and P6.3, and P6.5 ties P6.3 and P6.4 to the checkpoint. A Drive job runs under `orbit run` without Phase 5; under `orbit serve` it needs P5.1 and P5.2. The Drive source and the Rift sink do not depend on the Phase 4 connectors, only on its shared client rules; Phase 4 OAuth APIs may later reuse P6.6.
+
+Phase 7 follows the generic seams those phases already sketched: P7.1 and P7.2 re-home the P1.1 loop, the P6.1 destination interface and the P6.6 token provider as a product-agnostic core and a catalog of collections; P7.3 re-homes the P1.2 Cosmos client and the P6.4 Rift sink as connectors; P7.4 to P7.7 add an `http` sink connector on that contract. Existing connector behaviour is unchanged; amendments are listed, earlier text is not edited.
 
 ## Cross-phase rules (proposed)
 
@@ -66,3 +76,6 @@ Phase 6 follows the pieces it reuses: P6.1 needs P1.1 to P1.3 and P3.1, P6.6 (th
 - A Drive job saves its cursor only after the Rift commit for that batch succeeded or was confirmed unneeded, and every sink operation is repeatable, so a crash at any step is safe (P6.5 D1, D2).
 - The Rift sink writes only a non-main branch under `agent/`, never merges, never deletes a branch, and takes the Rift key only from an environment variable or a file reference, never from the config, the state file, a log, or the repository (P6.4 D2, D8). The Drive credential follows the same rule (P6.2 D2).
 - Drive facts come from Google's pages retrieved 2026-12-01 and Rift facts from its guide and source; nothing was run against Drive. Unverified facts are blockers B-1 to B-8 in the Phase 6 README.
+
+- Phase 7 amends, by listing and not by editing, P1.1 (the loop talks only to seams; types select connectors; a missing `target.type` is always a configuration error, exit 2 (Q8 resolved); `orbit discover` prints a source catalog; the job holds a collections list with a per-collection destination target), P1.2 (the Cosmos client is a sink connector, behaviour unchanged), P1.3 (checkpoint after ack is a core rule; the core does not parse lake or Rift responses), P3.1 (rejects, dry-run and logs are core), P4.1 to P4.4 (API sources are connectors; upsert becomes a capability need), P5.1 to P5.3 (serve is core; connector floors are advertised by the connector), P6.1 (the kind table becomes catalog check; HTTP is a third connector; a missing type is always exit 2, Q8 resolved), P6.2 to P6.5 (Drive and Rift are connectors) and P6.6 (the token provider is core, with a client-credentials adapter). The full table is in the [Phase 7 README](phase-7/README.md).
+- The core knows nothing about Cosmos or Rift. A catalog of collections, a configured catalog, and Check, not a product table, decide whether a source and a destination may be paired (P7.1, P7.2).

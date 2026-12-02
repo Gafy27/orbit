@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { main } from '../src/cli.ts';
+import { sourceCollection } from '../src/contract.ts';
 import { loadConfig, type Job } from '../src/config.ts';
 import { OrbitError } from '../src/error.ts';
 import { floorWarnings, nextTick, shortestGapSeconds, ticksDuring } from '../src/schedule.ts';
@@ -32,7 +33,9 @@ const upsert = {
   kind: 'operational', write_mode: 'upsert', key: ['id'], columns: [{ name: 'id', type: 'text' }], schema_revision: 1, limits: { max_body_rows: 1000 },
 };
 const fetchDescribe = (async () => new Response(JSON.stringify(upsert), { status: 200 })) as typeof fetch;
-const empty: Source = { async *batches() {} };
+// The one collection every fake source offers: orders, keyed by id (P7.2 D1).
+const offers = () => [sourceCollection.parse({ name: 'orders', default_primary_key: ['id'] })];
+const empty: Source = { catalog: offers, async *batches() {} };
 
 // Runs `fn` with the pid of another live process on this host. A lock naming it is held, not stale.
 async function withOtherProcess<T>(fn: (pid: number) => Promise<T>): Promise<T> {
@@ -59,7 +62,7 @@ function fakeClock(start: number, horizon: number, stop: AbortController) {
 
 const job = (name: string, schedule: string) => `  - name: ${name}
     source: { type: postgres, table: public.${name}, watermark: updated_at, key: [id] }
-    target: { base_url: http://127.0.0.1:9, org: acme, table: ${name} }
+    target: { type: cosmos, base_url: http://127.0.0.1:9, org: acme, table: ${name} }
     ${schedule}
 `;
 
@@ -94,7 +97,7 @@ describe('schedule config', () => {
     assert.throws(() => load(yaml), (e: unknown) => e instanceof OrbitError && e.where === 'config');
   const cadenceOf = (yaml: string, name = 'a') => load(yaml).jobs.find((j) => j.name === name)?.cadence;
   const body = (extra: string, jobExtra: string) =>
-    `${extra}jobs:\n  - name: a\n    source: { type: postgres, table: t, key: [id] }\n    target: { base_url: http://127.0.0.1:9, org: o, table: t }\n    ${jobExtra}\n`;
+    `${extra}jobs:\n  - name: a\n    source: { type: postgres, table: t, key: [id] }\n    target: { type: cosmos, base_url: http://127.0.0.1:9, org: o, table: t }\n    ${jobExtra}\n`;
 
   it('reads the interval and the cron schedule of a job as seconds and an expression', () => {
     assert.deepEqual(cadenceOf(body('', 'interval: 5m')), { kind: 'interval', seconds: 300 });
@@ -199,6 +202,7 @@ describe('orbit serve', () => {
     let slowFirst = true;
     let advance = (_: number) => {};
     const source = (): Source => ({
+      catalog: offers,
       async *batches() {
         if (slowFirst) {
           slowFirst = false;
@@ -288,6 +292,7 @@ describe('orbit serve', () => {
     const fake = fakeClock(T0, T0 + 1 * MIN, stop);
     let heldDuringRun = false;
     const source = (): Source => ({
+      catalog: offers,
       async *batches() {
         heldDuringRun = existsSync(lock);
       },

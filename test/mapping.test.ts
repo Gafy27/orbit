@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { cosmosClient } from '../src/cosmos.ts';
+import { openCosmos } from '../src/destinations/cosmos.ts';
 import { rowMapper } from '../src/mapping.ts';
 import type { Row } from '../src/source.ts';
 
@@ -120,8 +120,8 @@ describe('mapper: untyped sources pass values through (P2.3 D2)', () => {
 
 describe('describe: the key must be a column (P2.3 D4 depends on it)', () => {
   const describeWith = (body: Row) =>
-    cosmosClient(
-      { base_url: 'http://127.0.0.1:1', org: 'a', table: 't', max_body_bytes: 1_000_000 },
+    openCosmos(
+      { type: 'cosmos', base_url: 'http://127.0.0.1:1', org: 'a', table: 't', max_body_bytes: 1_000_000 },
       {},
       { fetch: async () => new Response(JSON.stringify(body), { status: 200 }), retry: { tries: 1 } },
     ).describe();

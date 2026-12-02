@@ -1,12 +1,13 @@
 // One error type. `where` says which part failed and fixes the exit code (P1.1 D5).
-export type Where = 'config' | 'locked' | 'source' | 'mapping' | 'cosmos' | 'rejects' | 'state' | 'internal';
+// `auth`: a person's grant is missing or dead; the message names the `orbit auth` command that fixes it (P6.6 D7).
+export type Where = 'config' | 'locked' | 'source' | 'mapping' | 'destination' | 'rejects' | 'state' | 'auth' | 'internal';
 
 // Every failure that is not config or a held lock is exit 1 (P1.1 D5).
 const EXIT: Record<Where, 1 | 2 | 3> = {
-  config: 2, locked: 3, source: 1, mapping: 1, cosmos: 1, rejects: 1, state: 1, internal: 1,
+  config: 2, locked: 3, source: 1, mapping: 1, destination: 1, rejects: 1, state: 1, auth: 1, internal: 1,
 };
 
-// `details` are extra fields for the failure log line (e.g. Cosmos code and hint).
+// `details` are extra fields for the failure log line (e.g. a destination's code and hint).
 export class OrbitError extends Error {
   where: Where;
   details?: Record<string, unknown>;

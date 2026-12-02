@@ -91,7 +91,7 @@ const jobOf = (source: string, batch = 2): Job => {
   const file = join(dir, 'orbit.config.yaml');
   writeFileSync(
     file,
-    `jobs:\n  - name: s3\n    source: { type: s3, region: us-east-1, endpoint: ${baseUrl}, force_path_style: true, ${source} }\n    target: { base_url: http://127.0.0.1:1, org: a, table: t }\n    batch_size: ${batch}\n`,
+    `jobs:\n  - name: s3\n    source: { type: s3, region: us-east-1, endpoint: ${baseUrl}, force_path_style: true, ${source} }\n    target: { type: cosmos, base_url: http://127.0.0.1:1, org: a, table: t }\n    batch_size: ${batch}\n`,
   );
   const [first] = loadConfig(file).jobs;
   if (!first) throw new Error('no job in the test config');
@@ -309,7 +309,7 @@ describe('S3 through the CLI', () => {
     const run = mkdtempSync(join(dir, 'cli-'));
     writeFileSync(
       join(run, 'orbit.config.yaml'),
-      `jobs:\n  - name: s3\n    source: { type: s3, bucket: ${BUCKET}, prefix: in/, format: jsonl, region: us-east-1, endpoint: ${baseUrl}, force_path_style: true }\n    target: { base_url: ${cosmosUrl}, org: acme, table: t }\n    batch_size: 2\n`,
+      `jobs:\n  - name: s3\n    source: { type: s3, bucket: ${BUCKET}, prefix: in/, format: jsonl, region: us-east-1, endpoint: ${baseUrl}, force_path_style: true }\n    target: { type: cosmos, base_url: ${cosmosUrl}, org: acme, table: t }\n    batch_size: 2\n    collections: [{ name: ${BUCKET}/in/, primary_key: [id] }]\n`,
     );
     const env = { ORBIT_CONFIG: join(run, 'orbit.config.yaml'), ORBIT_STATE_DIR: join(run, 'state') };
     const log = () => undefined;
