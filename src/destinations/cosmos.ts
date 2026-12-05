@@ -20,7 +20,7 @@ export const cosmosSettings = z.strictObject({
   base_url: httpUrl.refine((u) => !new URL(u).username && !new URL(u).password, 'no credentials in the URL; use token_env'),
   org: name,
   table: name, // a collection may name its own table instead (P7.2 D4)
-  token_env: envName.optional(), // the variable holding Cosmos-Token; the same `*_env` rule as every secret (P1.1 D3)
+  token_env: envName.optional(), // the variable holding the admin token, sent as Authorization: Bearer; the same `*_env` rule as every secret (P1.1 D3)
   // Byte cap on one POST body (P1.2 D2). Cosmos's own limit is 1 MB; 1,000,000 is safe for both spellings.
   max_body_bytes: z.number().int().positive().default(1_000_000),
 });
@@ -131,7 +131,7 @@ export function openCosmos(settings: CosmosSettings, env: Env, opts: Destination
   const declarationOf = (d: Describe): DestinationDeclaration => ({ accepts: ['records'], sync_modes: syncModesOf(d) });
   const maxBatchOf = (d: Describe) => ({ rows: d.limits.max_body_rows, bytes: settings.max_body_bytes });
 
-  // P1.2 D3. Write headers come from the describe. Cosmos-Token is added only when token_env is set.
+  // P1.2 D3. Write headers come from the describe. Authorization: Bearer is added only when token_env is set.
   const PREFER = { upsert: 'resolution=merge-duplicates,return=minimal', append_only: 'return=minimal' } as const;
   const writeUrl = (d: Described) =>
     d.write_mode === 'upsert' && d.key.length ? `${base}?on_conflict=${encodeURIComponent(d.key.join(','))}` : base;
@@ -142,7 +142,7 @@ export function openCosmos(settings: CosmosSettings, env: Env, opts: Destination
   });
 
   const exchange = (url: string, init: RequestInit) =>
-    http.exchange(url, { ...init, headers: { ...(token && { 'Cosmos-Token': token }), ...init.headers } });
+    http.exchange(url, { ...init, headers: { ...(token && { Authorization: `Bearer ${token}` }), ...init.headers } });
 
   // Classifies a failed reply (P1.2 D4). stale_schema throws: the run must stop and re-describe (P1.2 D4).
   function failure(r: Reply): Again | Refusal | undefined {
