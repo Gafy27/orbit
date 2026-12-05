@@ -54,8 +54,9 @@ One container image, three roles chosen by command: `orbit api`, `orbit worker`,
 | [`PHASE8_P8.4_CONNECTIONS_AND_SECRETS.md`](PHASE8_P8.4_CONNECTIONS_AND_SECRETS.md) | **draft** (2026-12-05) P8.4 — D1–D6; named connections for sources and destinations, secrets stored encrypted and referenced as `secret:`, accounts as credentials. Amends P1.1 D3 (`_env` rule) |
 | [`PHASE8_P8.5_CONNECT_FOR_HOST_APPS.md`](PHASE8_P8.5_CONNECT_FOR_HOST_APPS.md) | **draft** (2026-12-05) P8.5 — D1–D7; connect tokens, end-user accounts, syncs created by the host, webhooks back to the host, the Cosmos example. Amends P6.8 |
 | [`PHASE8_P8.6_WORKERS_AND_ECS_DEPLOYMENT.md`](PHASE8_P8.6_WORKERS_AND_ECS_DEPLOYMENT.md) | **draft** (2026-12-05) P8.6 — D1–D6; DB-driven scheduler, leases with `SKIP LOCKED`, graceful stop, Supabase connection modes, ECS task layout, secrets and migrations. Amends P5.1 to P5.3 |
+| [`PHASE8_P8.7_IDP_CONNECTIONS_AND_WORKOS_PIPES.md`](PHASE8_P8.7_IDP_CONNECTIONS_AND_WORKOS_PIPES.md) | **draft** (2026-12-05) P8.7 — D1–D8; brokered connections: a generic `ConnectionProvider` seam, WorkOS Pipes first, so the broker runs consent, storage and refresh and Orbit only fetches tokens. Amends P8.4 D6, P8.5 D2 |
 
-Build order proposal: P8.1 → P8.4 → P8.2 → P8.3 → P8.6 → P8.5. (Storage first, then secrets, then the API, then the CLI on top of it; workers before the end-user flow so that syncs can actually run.)
+Build order proposal: P8.1 → P8.4 → P8.2 → P8.3 → P8.6 → P8.5 → P8.7. (Storage first, then secrets, then the API, then the CLI on top of it; workers before the end-user flow so that syncs can actually run.)
 
 ## Open questions
 
@@ -67,6 +68,7 @@ Build order proposal: P8.1 → P8.4 → P8.2 → P8.3 → P8.6 → P8.5. (Storag
 | Q4 | Are checkpoints moved to Postgres for all modes, or only in service mode? | Service mode only; file mode stays for the single-operator case (P8.1 D4). |
 | Q5 | Which providers are launched for end users first? | Google Drive, Gmail, Notion, since P6.9 already covers the Google verification path. |
 | Q6 | Plan limits per tenant (jobs, accounts, rows per month)? | Not in v1; leave `tenants.limits jsonb` so it can be added without a migration. |
+| Q8 | Native OAuth, brokered (WorkOS Pipes), or both per integration? | Both, per integration (P8.7). Brokered first for Drive, Gmail, Notion if Pipes offers them. |
 | Q7 | Supabase pooler: session mode (port 5432) or transaction mode (6543)? | Session or direct for workers (advisory locks, `LISTEN`); transaction mode is fine for the API. See P8.6 D4. |
 
 ## Cross-phase rules (proposed)

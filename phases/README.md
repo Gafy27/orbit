@@ -50,6 +50,7 @@ Status: **DRAFT** (Phases 1–3 pass 2, roasted 2026-11-27; Phase 4 pass 1, 2026
 | P8.4 | [Connections and secrets](phase-8/PHASE8_P8.4_CONNECTIONS_AND_SECRETS.md) | Named source and destination connections, encrypted write-only secrets, accounts as credentials, integrations in the database. | P8.1, P6.7 |
 | P8.5 | [Connect for host applications](phase-8/PHASE8_P8.5_CONNECT_FOR_HOST_APPS.md) | Connect tokens, end-user accounts, syncs created by the host, signed webhooks, the Cosmos example. Amends P6.8. | P8.1, P8.2, P8.4, P6.8 |
 | P8.6 | [Workers and ECS deployment](phase-8/PHASE8_P8.6_WORKERS_AND_ECS_DEPLOYMENT.md) | DB-driven scheduler with leases, graceful stop, Supabase connection modes, ECS layout. Amends P5.1 to P5.3. | P8.1, P5.1 to P5.3 |
+| P8.7 | [External connection providers](phase-8/PHASE8_P8.7_IDP_CONNECTIONS_AND_WORKOS_PIPES.md) | Generic `ConnectionProvider` seam, WorkOS Pipes first; the broker owns consent, tokens and refresh, Orbit fetches tokens at run time. Amends P8.4 D6, P8.5 D2. | P8.4, P8.5, P6.6 |
 
 ## Dependency map
 
