@@ -50,7 +50,7 @@ function fakeGoogle(files: DriveFile[]) {
       return json({ access_token: `token-${form.get('grant_type')}`, expires_in: 3600, refresh_token: 'refresh-1' });
     }
     if (url.hostname !== 'www.googleapis.com') return json({ error: 'not_found' }, 404);
-    if (url.pathname === '/drive/v3/about') return json({ user: { emailAddress: 'person@example.test' } });
+    if (url.pathname === '/drive/v3/about') return json({ user: { emailAddress: 'person@example.test', permissionId: 'perm-1' } });
     if (url.pathname === '/drive/v3/files') {
       const parent = /^'(.*)' in parents/.exec(url.searchParams.get('q') ?? '')?.[1] ?? '';
       const children = g.files.filter((f) => f.parents.includes(parent));
@@ -141,15 +141,15 @@ function configFile(opts: { source?: string; job?: string[] } = {}): string {
     path,
     [
       'timezone: UTC',
-      'credentials:',
+      'integrations:',
       '  drive:',
-      '    provider: gdrive',
+      '    provider: google',
       '    client_id_env: GID',
       '    client_secret_env: GSEC',
       '    scopes: [https://www.googleapis.com/auth/drive.readonly]',
       'jobs:',
       '  - name: contracts',
-      `    source: ${opts.source ?? '{ type: gdrive, credential: drive, folder_id: root }'}`,
+      `    source: ${opts.source ?? '{ type: gdrive, account: local:drive, folder_id: root }'}`,
       '    target: { type: rift, base_url: https://rift.example, space: orbit, branch: agent/orbit/drive-contracts, key_env: RIFT_KEY }',
       ...(opts.job ?? []),
     ].join('\n'),
@@ -160,7 +160,7 @@ function configFile(opts: { source?: string; job?: string[] } = {}): string {
 const envFor = (configPath: string) => ({
   ORBIT_CONFIG: configPath,
   ORBIT_STATE_DIR: join(dir, 'state'),
-  ORBIT_TOKEN_KEY: TOKEN_KEY,
+  ORBIT_TOKEN_KEYS: JSON.stringify([{ kid: 'k1', key: TOKEN_KEY }]),
   GID: 'client-id',
   GSEC: 'client-secret',
   RIFT_KEY,
@@ -190,7 +190,7 @@ const summaryOf = () => {
 describe('the gdrive source: consent, then a Drive tree into a Rift branch (P6.2, P6.1 D5)', () => {
   it('consent is stored once; the first run writes the tree and makes one commit that carries the cursor', async () => {
     const { google, rift, run } = await consented(configFile());
-    assert.ok(logs.some((e) => e.event === 'auth_stored' && e.account === 'person@example.test'));
+    assert.ok(logs.some((e) => e.event === 'auth_stored' && e.subject === 'person@example.test'));
 
     assert.equal(await run(), 0);
     assert.deepEqual([...rift.objects.keys()].sort(), ['Brief.docx', 'Notes/Plan.txt', 'Terms-root-ter.pdf', 'Terms.pdf']);
@@ -292,20 +292,20 @@ describe('the gdrive source: consent, then a Drive tree into a Rift branch (P6.2
     assert.equal(checked, 0);
     assert.ok(logs.some((e) => e.event === 'check' && e.supported === true));
 
-    const missing = configFile({ source: '{ type: gdrive, credential: drive, folder_id: nowhere }' });
+    const missing = configFile({ source: '{ type: gdrive, account: local:drive, folder_id: nowhere }' });
     const { run: runMissing } = await consented(missing);
     assert.equal(await runMissing(['check']), 2);
   });
 
-  it('a Drive source that names no credential, or both roots, is a config error before anything is sent', async () => {
-    assert.equal(await main(['run'], { env: envFor(configFile({ source: '{ type: gdrive, credential: nope, folder_id: root }' })), log }), 2);
+  it('a Drive source that names no account, or both roots, is a config error before anything is sent', async () => {
+    assert.equal(await main(['run'], { env: envFor(configFile({ source: '{ type: gdrive, account: local:nope, folder_id: root }' })), log }), 2);
     assert.equal(
       await main(['run'], {
-        env: envFor(configFile({ source: '{ type: gdrive, credential: drive, folder_id: root, shared_drive_id: drive1 }' })),
+        env: envFor(configFile({ source: '{ type: gdrive, account: local:drive, folder_id: root, shared_drive_id: drive1 }' })),
         log,
       }),
       2,
     );
-    assert.equal(gdriveSettings.safeParse({ type: 'gdrive', credential: 'drive' }).success, false, 'one root is required');
+    assert.equal(gdriveSettings.safeParse({ type: 'gdrive', account: 'local:drive' }).success, false, 'one root is required');
   });
 });

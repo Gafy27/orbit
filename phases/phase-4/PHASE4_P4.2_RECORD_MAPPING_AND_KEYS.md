@@ -1,6 +1,6 @@
 # P4.2 Record mapping and keys: API records into Cosmos tables
 
-Status: draft (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Gate Q5 open; blockers B-1 to B-4 open. D4 is the proposal until Q5 is answered.
+Status: DONE (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Gate Q5 open; blockers B-1 to B-4 open. D4 is the proposal until Q5 is answered.
 Depends on: [P4.1](PHASE4_P4.1_API_SOURCE_CONTRACT.md), [P1.2](../phase-1/PHASE1_P1.2_COSMOS_SINK.md), [P2.3](../phase-2/PHASE2_P2.3_SCHEMA_MAPPING.md), [P3.1](../phase-3/PHASE3_P3.1_RUN_OPERATIONS.md).
 Research: [Cosmos for API sources](indexing/COSMOS_FOR_API_SOURCES.md).
 

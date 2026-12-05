@@ -1,13 +1,15 @@
 import { z } from 'zod';
 import type { Env, Job } from './config.ts';
 import type { SourceCollection } from './contract.ts';
-import type { CredentialConfig } from './grant.ts';
+import type { Log } from './grant.ts';
 import type { Table } from './destination.ts';
 import type { Reject } from './rejects.ts';
+import type { Integration } from './providers.ts';
 import { apiOpen, apiSettings } from './sources/api.ts';
 import { postgresSettings, postgresSource } from './sources/pg.ts';
 import { s3Settings, s3Source } from './sources/s3.ts';
 import { gdriveSettings, gdriveSource } from './sources/gdrive.ts';
+import { gmailSettings, gmailSource } from './sources/gmail.ts';
 import { byType, type Registered } from './schema.ts';
 
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -76,11 +78,13 @@ export interface SourceConnector<S extends z.ZodObject = z.ZodObject> extends Re
   open(job: Job, cfg: z.output<S>, env: Env, opts: SourceOpts): Source;
 }
 
-// What a source may need beyond its own block: where grants are kept and which credentials the config names (P6.6).
-// The seams (fetch, retry) are test hooks, as for the destinations.
+// What a source may need beyond its own block: where the vault keeps accounts and which integrations the config names
+// (P6.6, P6.7 D2), the run's log and shutdown signal. The seams (fetch, retry) are test hooks, as for the destinations.
 export interface SourceOpts {
   stateDir: string;
-  credentials: Record<string, CredentialConfig>;
+  integrations: Record<string, Integration>;
+  log?: Log;
+  stop?: AbortSignal;
   fetch?: typeof fetch;
   retry?: unknown;
 }
@@ -91,13 +95,15 @@ export const SOURCES = {
   s3: { settings: s3Settings, floorSeconds: 1, open: s3Source },
   api: { settings: apiSettings, floorSeconds: 1, open: apiOpen },
   gdrive: { settings: gdriveSettings, floorSeconds: 1, open: gdriveSource },
+  // One request per message, every run (full refresh): a faster schedule would spend the mailbox's quota on re-reads.
+  gmail: { settings: gmailSettings, floorSeconds: 60, open: gmailSource },
 };
 
 export const sourceSchema = byType('source', SOURCES);
 
 // The job's source, opened. The config checked its type, so the lookup always finds a connector.
-// No grants and no credentials: a source that needs either fails with a config error before it reads anything.
-const NO_SOURCE_OPTS: SourceOpts = { stateDir: '', credentials: {} };
+// No accounts and no integrations: a source that needs either fails with a config error before it reads anything.
+const NO_SOURCE_OPTS: SourceOpts = { stateDir: '', integrations: {} };
 
 export function openSource(job: Job, env: Env, opts: SourceOpts = NO_SOURCE_OPTS): Source {
   const connector: SourceConnector = SOURCES[job.source.type];

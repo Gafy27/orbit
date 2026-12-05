@@ -1,6 +1,6 @@
 # P7.1 Generic core
 
-**Status:** **DRAFT** (2026-12-01, pass 3)
+**Status:** **DONE** (2026-12-01, pass 3)
 **Kind:** Decision
 **Depends on:** P1.1 (loop, config, CLI); P1.3 (checkpoint after acknowledgement, at-least-once, no DBOS); P3.1 (rejects, dry-run, logs); P5.1 to P5.3 (serve, backoff, health); P6.1 (destination interface); P6.6 (token provider)
 **Feeds:** P7.2, P7.3, P7.4; listed amendments to P1.1, P1.2, P1.3, P3.1, P4.x, P5.x and P6.x

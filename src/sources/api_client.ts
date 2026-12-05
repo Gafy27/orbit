@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { parseRetryAfter } from '../http.ts';
 import { apiError, type Answer, type Connector, type FailureClass, type Request } from '../connector.ts';
 import { safeJson } from '../error.ts';
+import type { Credential } from '../auth.ts';
 
 // D3. The client computes every wait; no connector sets one. Defaults live here; tests pass a faster policy.
 export const retryPolicy = z.object({
@@ -27,6 +28,18 @@ export interface ClientOpts {
   now?: () => number;
 }
 
+// A fixed bearer token from an environment variable (`token_env`). It cannot be renewed, so a 401 is final.
+export function staticCredential(token: string): Credential {
+  return {
+    async headers() {
+      return { Authorization: `Bearer ${token}` };
+    },
+    async recover() {
+      return false;
+    },
+  };
+}
+
 export interface ApiClient {
   send(req: Request): Promise<Answer>;
   pause(ms: number): Promise<void>;
@@ -36,7 +49,7 @@ export interface ApiClient {
 // One client per run. It sends one request at a time, so the pacing gap is also the only ordering (D3).
 export function apiClient(
   connector: Pick<Connector, 'pace_ms' | 'headers' | 'classify'>,
-  token: string,
+  cred: Credential,
   opts: ClientOpts = {},
 ): ApiClient {
   const policy = retryPolicy.parse(opts.retry ?? {});
@@ -61,7 +74,7 @@ export function apiClient(
 
   // One HTTP exchange. A network error or timeout comes back with no answer. Nothing from the URL's query or the
   // headers is kept: the token only ever reaches the Authorization header.
-  async function exchange(req: Request): Promise<{ answer?: Answer; retryAfter?: number }> {
+  async function exchange(req: Request, auth: Record<string, string>): Promise<{ answer?: Answer; retryAfter?: number }> {
     try {
       const res = await fetchFn(req.url, {
         method: req.method,
@@ -69,7 +82,7 @@ export function apiClient(
           ...connector.headers,
           Accept: 'application/json',
           ...(req.body !== undefined && { 'Content-Type': 'application/json' }),
-          Authorization: `Bearer ${token}`,
+          ...auth,
         },
         body: req.body === undefined ? undefined : JSON.stringify(req.body),
         signal: AbortSignal.timeout(policy.timeout_ms),
@@ -86,13 +99,22 @@ export function apiClient(
     let failures = 0; // 5xx and network attempts that count toward `tries`
     let pauses = 0; // 429 and 529 answers without Retry-After, for the back-off
     let paused = 0; // total pause on this request, against the cap
+    let renewed = false; // P6.6 D5: a 401 renews the grant's token once, then the request goes again
     for (;;) {
       await gap();
       stats.requests++;
-      const r = await exchange(req);
+      const auth = await cred.headers();
+      const r = await exchange(req, auth);
+      if (r.answer?.status === 401 && !renewed) {
+        renewed = true;
+        if (await cred.recover(auth)) continue; // the token was renewed: send the request again
+      }
 
       // 429 and 529 come first: 529 is a 5xx, but its answer says the request was not taken, so it is a pause (D3).
       if (r.answer && PAUSE_STATUSES.has(r.answer.status)) {
+        // P4.4 D5: a 429 the connector refuses (a plan that does not allow the request) is not a pause: it fails now.
+        const refused = connector.classify?.(r.answer);
+        if (refused) throw apiError(refused, `${label} -> ${r.answer.status}`);
         // Retry-After says when; without it the client backs off. Either way no try is used (D3).
         const ms = r.retryAfter !== undefined ? r.retryAfter + random() * policy.jitter_ms : backoff(++pauses);
         paused += ms;

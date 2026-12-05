@@ -1,12 +1,17 @@
 timezone: UTC
 default_interval: 30m
-# P6.6: the Google OAuth client for Drive. `orbit auth drive` consents to it once. No job uses it yet.
-credentials:
+# P6.7 D2: the Google OAuth client for Drive. `orbit auth drive` consents once and creates the account local:drive.
+integrations:
   drive:
-    provider: gdrive
+    provider: google
     client_id_env: GOOGLE_CLIENT_ID
     client_secret_env: GOOGLE_CLIENT_SECRET
     scopes: [https://www.googleapis.com/auth/drive.readonly]
+  sheets:
+    provider: google
+    client_id_env: GOOGLE_CLIENT_ID
+    client_secret_env: GOOGLE_CLIENT_SECRET
+    scopes: [https://www.googleapis.com/auth/spreadsheets.readonly, openid, https://www.googleapis.com/auth/userinfo.email]
 jobs:
   - name: workspaces
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.workspaces, key: [id] }
@@ -80,5 +85,24 @@ jobs:
   # Run once by hand: orbit run drive_cv (a dry run first: orbit run --dry-run drive_cv).
   - name: drive_cv
     interval: 1h
-    source: { type: gdrive, credential: drive, folder_id: 1dakAYZtUZO6Z8S43FCRaCrCh_dVy6dGq }
+    source: { type: gdrive, account: local:drive, folder_id: 1dakAYZtUZO6Z8S43FCRaCrCh_dVy6dGq }
     target: { type: rift, base_url: https://api.rift.gripe, space: job, branch: main, path_prefix: cv, key_env: RIFT_KEY }
+
+  # Iris "New York 1" tab (software engineering roles), read with the sheets grant (local:sheets). Manual: run by hand.
+  # Columns A-F of the sheet; the header is row 5, so the range starts there. Key: company + role (the sheet has no ID).
+  - name: iris_new_york_1
+    source:
+      type: api
+      connector: sheets
+      account: local:sheets
+      settings:
+        spreadsheet_id: 1TZVj-_XbhVBPRf-K3PF8TkK-GLYFJt-cETfVZXqqFac
+        range: "'New York 1'!A5:F"
+        properties:
+          Company: company
+          Role: role
+          Domain: domain
+          Experience: experience
+          Added: added
+        key: [company, role]
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: iris_new_york_1 }

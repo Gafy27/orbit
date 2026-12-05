@@ -1,6 +1,6 @@
 # P2.3: Row mapping (rename, CSV typing, key check)
 
-Status: **DRAFT** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
+Status: **DONE** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
 Depends on: [P1.2](../phase-1/PHASE1_P1.2_COSMOS_SINK.md) `/describe` and request packing; [P2.1](PHASE2_P2.1_POSTGRES_SOURCE.md), [P2.2](PHASE2_P2.2_S3_SOURCE.md) record shapes.
 Research: [`../phase-1/indexing/COSMOS_TABLE_API_READING.md`](../phase-1/indexing/COSMOS_TABLE_API_READING.md) ("To verify" #7: shape of `columns`).
 

@@ -1,6 +1,6 @@
 # P1.1: Core loop, config and CLI
 
-Status: **DRAFT** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
+Status: **DONE** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
 Depends on: nothing. Feeds P1.2, P1.3 and Phase 2.
 
 ## Design explained

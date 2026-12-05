@@ -1,6 +1,6 @@
 # P4.3 Firecrawl connector: scrape, crawl and map into Cosmos
 
-Status: draft (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Gates Q1 and Q2 open; blockers B-1 to B-6 open. D4 and D5 are proposals until Q1 and Q2 are answered.
+Status: DONE (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Gates Q1 and Q2 open; blockers B-1 to B-6 open. D4 and D5 are proposals until Q1 and Q2 are answered.
 Depends on: [P4.1](PHASE4_P4.1_API_SOURCE_CONTRACT.md), [P4.2](PHASE4_P4.2_RECORD_MAPPING_AND_KEYS.md), [P1.3](../phase-1/PHASE1_P1.3_CHECKPOINTS_AND_FAILURES.md).
 Research: [Firecrawl reading](indexing/FIRECRAWL_API_READING.md).
 

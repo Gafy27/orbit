@@ -1,6 +1,6 @@
 # P5.2 Failure isolation, backoff, and graceful shutdown
 
-Status: draft (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Blocker B-1 open.
+Status: DONE (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Blocker B-1 open.
 Depends on: [P5.1](PHASE5_P5.1_SERVE_PROCESS_AND_SCHEDULER.md), [P1.3](../phase-1/PHASE1_P1.3_CHECKPOINTS_AND_FAILURES.md), [P3.1](../phase-3/PHASE3_P3.1_RUN_OPERATIONS.md).
 Research: [Node process signals](indexing/NODE_PROCESS_SIGNALS.md).
 

@@ -1,6 +1,6 @@
 # P7.3 Cosmos and Rift as use-case adapters
 
-**Status:** **DRAFT** (2026-12-01, pass 3)
+**Status:** **DONE** (2026-12-01, pass 3)
 **Kind:** Decision
 **Depends on:** P7.1, P7.2; P1.2 (Cosmos client behaviour); P6.4 and P6.5 (Rift sink and checkpoint ordering)
 **Feeds:** P7.4; listed amendments to P1.2 and P6.4

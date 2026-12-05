@@ -77,7 +77,7 @@ const destination = (job: Job, ctx: Ctx, onRetry?: (n: RetryNotice) => void): De
 
 // The source a job names, opened with the run's seams.
 const sourceOf = (job: Job, ctx: Ctx): Source =>
-  ctx.openSource(job, ctx.env, ctx.sourceOpts ?? { stateDir: ctx.stateDir, credentials: {} });
+  ctx.openSource(job, ctx.env, ctx.sourceOpts ?? { stateDir: ctx.stateDir, integrations: {} });
 
 // Tag anything the source throws, so the log says "source" and not "internal".
 async function* fromSource(source: Source, cursor: Json | null, dryRun: boolean, batchRows: number): AsyncGenerator<Batch> {

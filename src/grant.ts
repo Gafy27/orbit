@@ -1,276 +1,356 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { dirname, join } from 'node:path';
-import { z } from 'zod';
 import type { Credential } from './auth.ts';
 import type { Env } from './config.ts';
-import { OrbitError, safeJson } from './error.ts';
+import { OrbitError } from './error.ts';
 import { httpClient, type HttpClient } from './http.ts';
-import { envName } from './schema.ts';
+import { adapters, call, type Client, type Integration, type Subject, type Tokens } from './providers.ts';
+import { openVault, type Account, type AccountView, type Fields, type Vault, type Written } from './vault.ts';
 
-// P6.6. A person consents once; Orbit renews the access token without that person. `orbit auth NAME` (consent) writes an
-// encrypted grant; `grantCredential` (the Credential seam of auth.ts) hands out access tokens and never a refresh token.
+// P6.6. A person consents once; Orbit renews the access token without that person. The token provider hands out access
+// tokens for an account id and never a refresh token. `orbit auth INTEGRATION` makes the single-operator account
+// `local:INTEGRATION` (P6.7 D10). Hosted accounts come from the connect flow (P6.8), not from this file.
 
-// The consent and token endpoints of each provider (RFC 6749, Google's OAuth 2.0 pages). A provider is added here and in
-// `providers` only; nothing else names one.
-const providers = {
-  gdrive: {
-    authorize: 'https://accounts.google.com/o/oauth2/v2/auth',
-    token: 'https://oauth2.googleapis.com/token',
-    account: 'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
-  },
-} as const;
-const providerNames = Object.keys(providers) as [keyof typeof providers, ...(keyof typeof providers)[]];
+export type Log = (event: Record<string, unknown>) => void;
 
-// ---- the config block: the names of environment variables, never values (P1.1 D3) ----------------------------------
+// P6.6 D5: renew this long before expiry. Not a setting.
+const EXPIRY_MARGIN_MS = 5 * 60_000;
+// P6.6 D5: an account that no job has refreshed for this long is refreshed by the daily check.
+export const IDLE_MS = 24 * 60 * 60_000;
+// P6.7 D8: the lease outlasts a token request and its retries.
+const LEASE_MS = 3 * 60_000;
+// P6.6 D6: a process that does not hold the lease waits this long, reads the account again, and gives up after LEASE_TRIES.
+const LEASE_WAIT_MS = { min: 200, max: 600 };
+const LEASE_TRIES = 60;
+// P6.6 D5: a rotated refresh token that will not save is retried with this backoff cap.
+const SAVE_BACKOFF_CAP_MS = 30_000;
+const CONSENT_WAIT_MS = 5 * 60_000; // the time the operator has to finish the browser step
 
-export const credentialName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, ".", "_" and "-" only');
-export const credentialSchema = z.strictObject({
-  provider: z.enum(providerNames),
-  client_id_env: envName,
-  client_secret_env: envName.optional(), // a Desktop-app client may have no secret (RFC 8252 section 8.5)
-  scopes: z.array(z.string().min(1)).min(1),
-});
-export type CredentialConfig = z.output<typeof credentialSchema>;
-
-// ---- the store: one sealed file per credential, under <state>/tokens/ (D4) ---------------------------------------
-
-// What the store holds. The refresh token is here and nowhere else; `dead` is set when the provider refuses a refresh.
-const storedGrant = z.strictObject({
-  provider: z.enum(providerNames),
-  account: z.string().min(1),
-  scopes: z.array(z.string().min(1)).min(1),
-  refresh_token: z.string().min(1),
-  access: z.strictObject({ token: z.string().min(1), expires_at: z.number() }).optional(),
-  dead: z.strictObject({ reason: z.string(), at: z.number() }).optional(),
-});
-type Stored = z.output<typeof storedGrant>;
-type Access = NonNullable<Stored['access']>;
-
-// AES-256-GCM. The credential's name is bound as associated data, so a file moved to another name does not open.
-const sealed = z.strictObject({ v: z.literal(1), iv: z.base64(), tag: z.base64(), data: z.base64() });
-const KEY_ENV = 'ORBIT_TOKEN_KEY';
-
-const keyFrom = (env: Env): Buffer => {
-  const raw = env[KEY_ENV];
-  const key = raw !== undefined && z.base64().safeParse(raw).success ? Buffer.from(raw, 'base64') : undefined;
-  if (key === undefined || key.length !== 32) {
-    throw new OrbitError('config', `${KEY_ENV} must hold 32 random bytes in base64 (create one with: openssl rand -base64 32)`);
-  }
-  return key;
-};
-
-const seal = (key: Buffer, cred: string, grant: Stored): string => {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(Buffer.from(cred));
-  const data = Buffer.concat([cipher.update(JSON.stringify(grant), 'utf8'), cipher.final()]);
-  return JSON.stringify({ v: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') });
-};
-
-const open = (key: Buffer, cred: string, text: string, file: string): Stored => {
-  const envelope = sealed.safeParse(safeJson(text));
-  if (!envelope.success) throw new OrbitError('state', `${file} is not a token file Orbit wrote`);
-  let plain: unknown;
-  try {
-    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.data.iv, 'base64'));
-    decipher.setAAD(Buffer.from(cred));
-    decipher.setAuthTag(Buffer.from(envelope.data.tag, 'base64'));
-    const bytes = Buffer.concat([decipher.update(Buffer.from(envelope.data.data, 'base64')), decipher.final()]);
-    plain = safeJson(bytes.toString('utf8'));
-  } catch {
-    throw new OrbitError('config', `${KEY_ENV} does not open the token file for '${cred}'`);
-  }
-  const grant = storedGrant.safeParse(plain);
-  if (!grant.success) throw new OrbitError('state', `${file} holds no valid grant`);
-  return grant.data;
-};
-
-const ioError = (file: string, e: unknown): OrbitError =>
-  new OrbitError('state', `cannot use token file ${file}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
-
-const fileFor = (stateDir: string, cred: string): string => join(stateDir, 'tokens', `${cred}.json`);
-
-// `undefined` when no grant is stored yet.
-function readStored(file: string, cred: string, key: Buffer): Stored | undefined {
-  let text: string;
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw ioError(file, e);
-  }
-  return open(key, cred, text, file);
+export interface GrantDeps {
+  env: Env;
+  stateDir: string;
+  integrations: Record<string, Integration>;
+  log?: Log;
+  stop?: AbortSignal; // shutdown: a save still being retried gives up
+  fetch?: typeof fetch;
+  retry?: unknown;
+  notify?: (change: Change) => void; // P6.8 D7: where a hosted account's status change goes
 }
 
-// Temp file with mode 600, fsync, rename (P1.3 D1): a crash leaves the old grant or the new one, never a mix.
-function writeStored(file: string, cred: string, key: Buffer, grant: Stored): void {
-  const body = seal(key, cred, grant);
-  const tmp = `${file}.tmp`;
-  try {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    rmSync(tmp, { force: true });
-    const fd = openSync(tmp, 'wx', 0o600);
-    try {
-      writeFileSync(fd, body);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, file);
-  } catch (e) {
-    throw ioError(file, e);
-  }
+// What a status change tells the host (P6.8 D7). Only an account with an owner is a hosted one.
+export interface Change {
+  type: 'account.connected' | 'account.reconnected' | 'account.dead';
+  account: string;
+  owner?: string;
+  integration: string;
+  status: 'active' | 'dead';
+  reason?: string;
 }
 
-// ---- the token endpoint -----------------------------------------------------------------------------------------
+export interface ConsentDeps extends GrantDeps {
+  openUrl?: (url: string) => void; // the system browser; the URL is logged too, for a headless host
+  waitMs?: number;
+}
 
-const tokenReply = z.looseObject({
-  access_token: z.string().min(1),
-  expires_in: z.coerce.number().nonnegative().optional(), // absent: treated as already expiring, so the next call renews
-  refresh_token: z.string().min(1).optional(), // a refresh may rotate the refresh token; a consent always has one
-});
-const accountReply = z.object({ user: z.object({ emailAddress: z.string().min(1) }) });
-const refusalBody = z.looseObject({ error: z.string().optional(), error_description: z.string().optional() });
+type Access = NonNullable<Account['access']>;
 
-type Sent<T> = { ok: true; value: T } | { ok: false; reason: string };
+// ---- what a person does to fix an account (P6.6 D7) ------------------------------------------------------------------
 
-const post = (params: Record<string, string>): RequestInit => ({
-  method: 'POST',
-  headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-  body: new URLSearchParams(params).toString(),
-  redirect: 'manual',
-});
+// `local:` accounts are fixed on the operator's machine. Hosted accounts are reconnected through the host application.
+export function reconnect(id: string): { text: string; command?: string } {
+  if (id.startsWith('local:')) {
+    const command = `orbit auth ${id.slice('local:'.length)}`;
+    return { text: `Run: ${command}`, command };
+  }
+  return { text: 'Reconnect it through the host application.' };
+}
 
-// One call to a provider endpoint, retried on transient failures (http.ts). `invalid_grant` is an answer, not a failure:
-// the grant is dead, and the caller records it. Any other refusal is final and thrown.
-async function send<T>(http: HttpClient, what: string, url: string, init: RequestInit, read: (text: string) => T | undefined): Promise<Sent<T>> {
-  return http.retrying<Sent<T>>(what, async () => {
-    const r = await http.exchange(url, init);
-    if (r.ok) {
-      const value = read(r.text);
-      if (value === undefined) throw new OrbitError('source', `${url} replied with an unexpected body`);
-      return { done: true, value: { ok: true, value } };
-    }
-    const body = refusalBody.safeParse(safeJson(r.text)).data;
-    if (body?.error === 'invalid_grant') {
-      return { done: true, value: { ok: false, reason: (body.error_description ?? 'invalid_grant').slice(0, 200) } };
-    }
-    const bad = http.classify(r);
-    if (bad === undefined) throw new OrbitError('internal', `${url}: a failed reply was not classified`);
-    if ('refused' in bad) throw http.refusedError(bad);
-    return bad;
+const deadError = (a: Account): OrbitError => {
+  const fix = reconnect(a.id);
+  return new OrbitError('auth', `account ${a.id}: its grant is dead (${a.reason ?? 'unknown'}). ${fix.text}`, {
+    details: { class: 'auth', account: a.id, ...(fix.command === undefined ? {} : { command: fix.command }) },
   });
-}
+};
 
-const tokenOf = (text: string) => {
-  const parsed = tokenReply.safeParse(safeJson(text));
-  return parsed.success ? parsed.data : undefined;
-};
-const accountOf = (text: string) => {
-  const parsed = accountReply.safeParse(safeJson(text));
-  return parsed.success ? parsed.data.user.emailAddress : undefined;
-};
-const expiring = (t: z.output<typeof tokenReply>): Access => ({
-  token: t.access_token,
-  expires_at: Date.now() + (t.expires_in ?? 0) * 1000,
-});
+const missingError = (id: string): OrbitError =>
+  new OrbitError('config', `no connected account ${id}. ${reconnect(id).text}`, { details: { account: id } });
+
+// ---- small helpers ---------------------------------------------------------------------------------------------------
+
+const fresh = (a: Access): boolean => a.expires_at - Date.now() > EXPIRY_MARGIN_MS;
+// A reply without expires_in is treated as already expiring, so the next use renews it (B-13: Notion's lifetime is unknown).
+export const expiring = (t: Tokens): Access =>({ token: t.access_token, expires_at: Date.now() + (t.expires_in ?? 0) * 1000 });
 
 const need = (env: Env, name: string): string => {
   const value = env[name];
   if (!value) throw new OrbitError('config', `environment variable ${name} is not set`);
   return value;
 };
-const clientParams = (cfg: CredentialConfig, env: Env): Record<string, string> =>
-  cfg.client_secret_env
-    ? { client_id: need(env, cfg.client_id_env), client_secret: need(env, cfg.client_secret_env) }
-    : { client_id: need(env, cfg.client_id_env) };
+export const clientOf = (integ: Integration, env: Env): Client => ({
+  id: need(env, integ.client_id_env),
+  ...(integ.client_secret_env === undefined ? {} : { secret: need(env, integ.client_secret_env) }),
+});
 
-const reauth = (cred: string, why: string): OrbitError =>
-  new OrbitError('auth', `grant '${cred}': ${why}. Run: orbit auth ${cred}`, { details: { credential: cred, command: `orbit auth ${cred}` } });
+const sleep = (ms: number, stop?: AbortSignal) =>
+  new Promise<void>((ok) => {
+    const timer = setTimeout(ok, ms);
+    stop?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      ok();
+    }, { once: true });
+  });
 
-// ---- the Credential seam (auth.ts): Get and Recover, with one renewal at a time per grant (P6.6 D5, D6) ---------
+const fieldsOf = (a: Account): Fields => {
+  const { id: _id, version: _version, ...rest } = a;
+  return rest;
+};
 
-// Renew a few minutes before expiry (P6.6 D5). Not a setting.
-const EXPIRY_MARGIN_MS = 5 * 60_000;
-const fresh = (a: Access): boolean => a.expires_at - Date.now() > EXPIRY_MARGIN_MS;
+const integrationOf = (a: Account, deps: GrantDeps): Integration => {
+  const integ = deps.integrations[a.integration];
+  if (integ === undefined) throw new OrbitError('config', `account ${a.id} names integration '${a.integration}', which is not in the config`);
+  return integ;
+};
 
-// One access token and one renewal in flight per grant in this process. The store file is the grant's identity.
-const live = new Map<string, Access>();
-const pending = new Map<string, Promise<Access>>();
-
-export interface GrantDeps {
-  env: Env;
-  stateDir: string;
-  fetch?: typeof fetch;
-  retry?: unknown; // the retry budget (http.ts retryPolicy); tests pass a fast one
+// A stored account that may be used: not dead, not paused, present. Reads only; no provider call.
+function usable(id: string, vault: Vault): Account {
+  const a = vault.load(id);
+  if (a === undefined) throw missingError(id);
+  if (a.status === 'dead') throw deadError(a);
+  if (a.status === 'disabled') throw new OrbitError('config', `account ${id} is paused`, { details: { account: id } });
+  return a;
 }
 
-export function grantCredential(cred: string, cfg: CredentialConfig, deps: GrantDeps): Credential {
-  const provider = providers[cfg.provider];
-  const key = keyFrom(deps.env);
-  const client = clientParams(cfg, deps.env);
-  const file = fileFor(deps.stateDir, cred);
-  const http = httpClient({ label: `${cred} (${cfg.provider})`, fetch: deps.fetch, retry: deps.retry });
+// ---- the token provider (P6.6 D1, D5, D6) -----------------------------------------------------------------------------
 
-  // Refreshes with the stored refresh token. A fresh access token already on disk is used unless `force` refuses it.
-  async function renew(force: boolean): Promise<Access> {
-    const stored = readStored(file, cred, key);
-    if (!stored) throw reauth(cred, 'no grant is stored');
-    if (stored.dead) throw reauth(cred, `the grant is dead (${stored.dead.reason})`);
-    if (!force && stored.access && fresh(stored.access)) return stored.access;
+// One renewal in flight per account in this process: a caller that arrives during it waits for the same result. Across
+// processes the vault lease does the same job (P6.6 D6, L2).
+const gates = new Map<string, Promise<Access>>();
 
-    const sent = await send(http, 'refresh', provider.token, post({ ...client, grant_type: 'refresh_token', refresh_token: stored.refresh_token }), tokenOf);
-    if (!sent.ok) {
-      writeStored(file, cred, key, { ...stored, access: undefined, dead: { reason: sent.reason, at: Date.now() } });
-      throw reauth(cred, `Google refused the refresh (${sent.reason})`);
+interface Mode {
+  force?: boolean; // refresh even when the stored token is fresh (the daily check)
+  sent?: string; // the access token a failed request used (a 401): a token renewed since then is used without a refresh
+}
+
+function access(id: string, deps: GrantDeps, mode: Mode): Promise<Access> {
+  const key = `${deps.stateDir}\0${id}`;
+  const running = gates.get(key);
+  if (running) return running;
+  const next = resolve(id, deps, mode).finally(() => gates.delete(key));
+  gates.set(key, next);
+  return next;
+}
+
+async function resolve(id: string, deps: GrantDeps, mode: Mode): Promise<Access> {
+  const vault = openVault(deps.stateDir, deps.env);
+  for (let tries = 1; ; tries++) {
+    if (tries > LEASE_TRIES) throw new OrbitError('source', `account ${id}: another process kept renewing it; try again`);
+    const cur = usable(id, vault);
+    const have = cur.access;
+    if (!mode.force && have !== undefined && fresh(have) && (mode.sent === undefined || have.token !== mode.sent)) return have;
+
+    const holder = vault.lease(id, LEASE_MS);
+    if (holder === undefined) {
+      await sleep(LEASE_WAIT_MS.min + Math.random() * (LEASE_WAIT_MS.max - LEASE_WAIT_MS.min), deps.stop);
+      continue;
     }
-    const access = expiring(sent.value);
-    writeStored(file, cred, key, { ...stored, refresh_token: sent.value.refresh_token ?? stored.refresh_token, access, dead: undefined });
-    return access;
+    let renewed: Access | undefined;
+    try {
+      const under = vault.load(id);
+      // Saved since we read it (another process renewed it, or marked it): use what is stored now.
+      if (under === undefined || under.version !== cur.version) continue;
+      renewed = await refresh(under, vault, deps, holder);
+    } finally {
+      vault.release(id, holder);
+    }
+    if (renewed !== undefined) return renewed;
+  }
+}
+
+// One refresh, made while the lease is held. Returns the new access token once it is saved, or undefined when another save
+// got in first. A refused refresh marks the account dead, unless the stored version has moved on (P6.6 D7, L4).
+async function refresh(rec: Account, vault: Vault, deps: GrantDeps, holder: string): Promise<Access | undefined> {
+  const integ = integrationOf(rec, deps);
+  const adapter = adapters[rec.provider];
+  const http = httpClient({ label: `${rec.id} (${rec.provider})`, fetch: deps.fetch, retry: deps.retry });
+  const req = adapter.tokenRequest(clientOf(integ, deps.env), { refresh_token: rec.refresh_token });
+  const sent = await call(http, 'refresh', req.url, req.init, adapter.parse, adapter.refusal);
+
+  if (!sent.ok) {
+    const now = vault.load(rec.id);
+    if (now === undefined || now.version !== rec.version) return undefined;
+    const dead: Fields = { ...fieldsOf(rec), status: 'dead', reason: 'refused', access: undefined };
+    if (!vault.write(rec.id, rec.version, dead).ok) return undefined;
+    deps.log?.({ event: 'account', account: rec.id, integration: rec.integration, status: 'dead', reason: 'refused', detail: sent.reason });
+    deps.notify?.({ type: 'account.dead', account: rec.id, owner: rec.owner, integration: rec.integration, status: 'dead', reason: 'refused' });
+    throw deadError({ ...rec, ...dead, version: rec.version });
   }
 
-  // Joins the renewal in flight, if any: a caller that arrives during a refresh waits for it and uses its result.
-  const obtain = (force: boolean): Promise<Access> => {
-    const running = pending.get(file);
-    if (running) return running;
-    const have = live.get(file);
-    if (!force && have && fresh(have)) return Promise.resolve(have);
-    const next = renew(force)
-      .then((a) => {
-        live.set(file, a);
-        return a;
-      })
-      .finally(() => pending.delete(file));
-    pending.set(file, next);
-    return next;
+  const access = expiring(sent.value);
+  const rotated = sent.value.refresh_token !== undefined && sent.value.refresh_token !== rec.refresh_token;
+  const next: Fields = {
+    ...fieldsOf(rec),
+    refresh_token: sent.value.refresh_token ?? rec.refresh_token,
+    access,
+    refreshed_at: Date.now(),
   };
+  // P6.6 D5: a rotated refresh token is saved before its access token is used. If the save fails, the pair stays in memory
+  // and the lease is kept while the save is retried, until it works or the process is told to stop.
+  for (let attempt = 1; ; attempt++) {
+    let written: Written;
+    try {
+      written = vault.write(rec.id, rec.version, next);
+    } catch (e) {
+      if (!rotated) throw e;
+      if (deps.stop?.aborted) {
+        throw new OrbitError('state', `shutdown while saving the rotated refresh token of ${rec.id}; that account may need a reconnect`, { cause: e });
+      }
+      deps.log?.({ event: 'warning', account: rec.id, message: `saving the rotated refresh token failed (attempt ${attempt}); retrying` });
+      await sleep(Math.min(SAVE_BACKOFF_CAP_MS, 500 * 2 ** (attempt - 1)), deps.stop);
+      vault.renew(rec.id, holder, LEASE_MS);
+      continue;
+    }
+    return written.ok ? access : undefined;
+  }
+}
 
+// The Credential a source or a destination uses (auth.ts): the header for each request, and a renewal after a 401 (P6.6 D5).
+export function accountCredential(id: string, deps: GrantDeps): Credential {
   return {
     async headers() {
-      return { Authorization: `Bearer ${(await obtain(false)).token}` };
+      return { Authorization: `Bearer ${(await access(id, deps, {})).token}` };
     },
     async recover(sent) {
-      // Another job already renewed the token this request used: retry with that one, without a second refresh (D6).
-      const have = live.get(file);
-      if (!pending.has(file) && have && sent.Authorization !== `Bearer ${have.token}`) return true;
-      await obtain(true);
+      await access(id, deps, { sent: (sent.Authorization ?? '').replace(/^Bearer /, '') });
       return true;
     },
   };
 }
 
-// ---- consent: `orbit auth NAME`, the loopback redirect with PKCE (P6.6 D2) -----------------------------------------
+// The daily check (P6.6 D5). Refreshes each active account that no job has refreshed for a day, so an idle account is not left
+// to die of inactivity and a dead one is found before a job needs it. Failures are logged, never raised: serve keeps running.
+export async function refreshIdle(deps: GrantDeps): Promise<void> {
+  let accounts: AccountView[];
+  try {
+    accounts = openVault(deps.stateDir, deps.env).list();
+  } catch (e) {
+    deps.log?.({ event: 'warning', message: `daily account check skipped: ${e instanceof Error ? e.message : String(e)}` });
+    return;
+  }
+  for (const a of accounts) {
+    if (a.status !== 'active' || Date.now() - a.refreshed_at < IDLE_MS) continue;
+    try {
+      await access(a.id, deps, { force: true });
+    } catch (e) {
+      if (e instanceof OrbitError && e.where === 'auth') continue; // dead: the account event was logged when it was marked
+      deps.log?.({ event: 'warning', account: a.id, message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+}
 
-// How long the operator has to finish the browser step. A wait, not a retry: the command exits when it passes.
-const CONSENT_WAIT_MS = 5 * 60_000;
+// The lines `orbit check` and `orbit serve` print for the accounts the jobs name (P6.6 D7, D10). No token, no label.
+export function accountReport(ids: string[], deps: GrantDeps): Record<string, unknown>[] {
+  const vault = openVault(deps.stateDir, deps.env);
+  const lines: Record<string, unknown>[] = [];
+  for (const id of ids) {
+    const a = vault.view(id);
+    if (a === undefined) lines.push({ event: 'warning', account: id, message: `no connected account. ${reconnect(id).text}` });
+    else {
+      const { id: account, ...view } = a;
+      lines.push({ event: 'account', account, ...view, ...(a.status === 'dead' ? { message: reconnect(id).text } : {}) });
+    }
+  }
+  for (const file of vault.insecureFiles()) {
+    lines.push({ event: 'warning', message: `${file} is readable by other users; set its mode to 600 (P6.7 D10)` });
+  }
+  return lines;
+}
 
-export interface ConsentDeps extends GrantDeps {
-  log: (event: Record<string, unknown>) => void;
-  openUrl?: (url: string) => void; // the system browser; the URL is logged too, for a headless host
-  waitMs?: number;
+// The code exchange and the checks every consent makes, loopback or hosted (P6.6 D9, P6.8 D3): a refresh token must come back,
+// the required scopes must be granted, and the provider must say who granted them. `fix` tells the person what to do next.
+export async function redeem(
+  integ: Integration,
+  env: Env,
+  http: HttpClient,
+  grant: { code: string; verifier?: string; redirect: string },
+  fix: string,
+): Promise<{ tokens: Tokens & { refresh_token: string }; subject: Subject }> {
+  const adapter = adapters[integ.provider];
+  const req = adapter.tokenRequest(clientOf(integ, env), grant);
+  const sent = await call(http, 'code exchange', req.url, req.init, adapter.parse, adapter.refusal);
+  if (!sent.ok) throw new OrbitError('auth', `${integ.provider} refused the authorization code (${sent.reason})`);
+  const tokens = sent.value;
+  const refresh_token = tokens.refresh_token;
+  if (refresh_token === undefined) {
+    throw new OrbitError('auth', `${integ.provider} sent no refresh token. Remove Orbit's access in your ${integ.provider} account settings and ${fix}`);
+  }
+  // P6.6 D9: with granular consent the provider may grant fewer scopes; a required one that is missing fails the connect.
+  const granted = tokens.scope?.split(' ');
+  const missing = integ.scopes.filter((s) => granted !== undefined && !granted.includes(s));
+  if (missing.length > 0) {
+    throw new OrbitError('auth', `the grant lacks scope(s) ${missing.join(' ')}; nothing was stored. ${fix}`, { details: { reason: 'scope_missing' } });
+  }
+  const who = await adapter.subject(http, tokens, integ.scopes);
+  if (!who.ok) throw new OrbitError('auth', `could not read who granted access (${who.reason}); nothing was stored`);
+  return { tokens: { ...tokens, refresh_token }, subject: who.value };
+}
+
+// ---- consent: `orbit auth INTEGRATION`, the loopback redirect (P6.6 D2) -----------------------------------------------
+
+export async function consent(name: string, deps: ConsentDeps): Promise<string> {
+  const integ = deps.integrations[name];
+  if (integ === undefined) throw new OrbitError('config', `no integrations entry named '${name}'`);
+  const adapter = adapters[integ.provider];
+  const client = clientOf(integ, deps.env);
+  const id = `local:${name}`;
+  const vault = openVault(deps.stateDir, deps.env);
+  const current = vault.load(id);
+  const http = httpClient({ label: `${id} (${integ.provider})`, fetch: deps.fetch, retry: deps.retry });
+
+  const verifier = adapter.pkce ? randomBytes(32).toString('base64url') : undefined; // RFC 7636
+  const state = randomBytes(16).toString('base64url');
+  const challenge = verifier === undefined ? undefined : createHash('sha256').update(verifier).digest('base64url');
+  const { server, redirect, back } = await listenForRedirect();
+  try {
+    const url = adapter.authorize({ client, redirect, scopes: integ.scopes, state, challenge });
+    deps.log?.({ event: 'auth_waiting', integration: name, url: url.href });
+    deps.openUrl?.(url.href);
+
+    const reply = await within(back, deps.waitMs ?? CONSENT_WAIT_MS);
+    if (reply.error !== undefined) throw new OrbitError('auth', `consent was not given: ${reply.error}`);
+    if (reply.state !== state || reply.code === undefined) {
+      throw new OrbitError('auth', "the redirect did not carry this command's state and a code; nothing was stored");
+    }
+
+    const { tokens, subject } = await redeem(integ, deps.env, http, { code: reply.code, verifier, redirect }, `run orbit auth ${name} again and allow the scopes`);
+    if (current !== undefined && current.subject.id !== subject.id) {
+      // P6.8 D6: a reconnect that names another subject changes nothing: the account's jobs and cursors belong to the first.
+      throw new OrbitError('auth', `this consent is for a different ${integ.provider} account than ${id}; nothing changed. Sign in with the account you connected first`, {
+        details: { reason: 'subject_mismatch' },
+      });
+    }
+
+    const now = Date.now();
+    const next: Fields = {
+      integration: name,
+      provider: integ.provider,
+      subject,
+      scopes: integ.scopes,
+      refresh_token: tokens.refresh_token,
+      access: expiring(tokens),
+      status: 'active',
+      connected_at: current?.connected_at ?? now,
+      refreshed_at: now,
+    };
+    if (!vault.write(id, current?.version ?? 0, next).ok) {
+      throw new OrbitError('state', `${id} changed while you were consenting; run orbit auth ${name} again`);
+    }
+    deps.log?.({ event: 'auth_stored', account: id, subject: subject.label });
+    deps.log?.({ event: 'account', account: id, integration: name, status: 'active', reason: current === undefined ? 'connected' : 'reconnected' });
+    return subject.label;
+  } finally {
+    server.close();
+  }
 }
 
 interface Redirect {
@@ -279,7 +359,7 @@ interface Redirect {
   error?: string;
 }
 
-// The redirect listener on 127.0.0.1 at an unused port. The first request to `/` is the redirect.
+// The redirect listener on 127.0.0.1 at an unused port. The first request to `/` is the redirect (RFC 8252 section 7.3).
 async function listenForRedirect(): Promise<{ server: ReturnType<typeof createServer>; redirect: string; back: Promise<Redirect> }> {
   let answer: (r: Redirect) => void = () => {};
   const back = new Promise<Redirect>((ok) => (answer = ok));
@@ -309,55 +389,3 @@ const within = <T>(p: Promise<T>, ms: number): Promise<T> => {
   });
   return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 };
-
-// Returns the account whose grant is now stored. Prints no token, code, verifier or refresh token.
-export async function consent(cred: string, cfg: CredentialConfig, deps: ConsentDeps): Promise<string> {
-  const provider = providers[cfg.provider];
-  const key = keyFrom(deps.env);
-  const client = clientParams(cfg, deps.env);
-  const file = fileFor(deps.stateDir, cred);
-  const http = httpClient({ label: `${cred} (${cfg.provider})`, fetch: deps.fetch, retry: deps.retry });
-
-  const verifier = randomBytes(32).toString('base64url'); // RFC 7636: 43 characters, S256 below
-  const state = randomBytes(16).toString('base64url');
-  const { server, redirect, back } = await listenForRedirect();
-  try {
-    const url = new URL(provider.authorize);
-    url.search = new URLSearchParams({
-      client_id: need(deps.env, cfg.client_id_env),
-      redirect_uri: redirect,
-      response_type: 'code',
-      scope: cfg.scopes.join(' '),
-      state,
-      code_challenge: createHash('sha256').update(verifier).digest('base64url'),
-      code_challenge_method: 'S256',
-      access_type: 'offline', // B-10: asked for explicitly, so a refresh token comes back
-      prompt: 'consent',
-    }).toString();
-    deps.log({ event: 'auth_waiting', credential: cred, url: url.href });
-    deps.openUrl?.(url.href);
-
-    const reply = await within(back, deps.waitMs ?? CONSENT_WAIT_MS);
-    if (reply.error !== undefined) throw new OrbitError('auth', `consent was not given: ${reply.error}`);
-    if (reply.state !== state || reply.code === undefined) {
-      throw new OrbitError('auth', 'the redirect did not carry this command\'s state and a code; nothing was stored');
-    }
-
-    const sent = await send(http, 'code exchange', provider.token, post({ ...client, grant_type: 'authorization_code', code: reply.code, code_verifier: verifier, redirect_uri: redirect }), tokenOf);
-    if (!sent.ok) throw new OrbitError('auth', `Google refused the authorization code (${sent.reason})`);
-    if (sent.value.refresh_token === undefined) {
-      throw new OrbitError('auth', `Google sent no refresh token. Remove Orbit's access at https://myaccount.google.com/permissions and run orbit auth ${cred} again`);
-    }
-
-    const access = expiring(sent.value);
-    const who = await send(http, 'account lookup', provider.account, { headers: { Authorization: `Bearer ${access.token}` } }, accountOf);
-    if (!who.ok) throw new OrbitError('auth', `Google refused the account lookup (${who.reason})`);
-
-    writeStored(file, cred, key, { provider: cfg.provider, account: who.value, scopes: cfg.scopes, refresh_token: sent.value.refresh_token, access });
-    live.delete(file); // a token cached from an earlier grant is not this one
-    deps.log({ event: 'auth_stored', credential: cred, account: who.value });
-    return who.value;
-  } finally {
-    server.close();
-  }
-}

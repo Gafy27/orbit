@@ -2,7 +2,7 @@
 
 Status: **draft** (2026-12-01). Design only; nothing here is binding until Gabriel says yes.
 
-**Objective:** know how Google Drive reports changes, how it serves and exports file bytes, what its auth, OAuth consent, refresh and quotas allow, and how Rift stages, commits and limits writes, so P6.1 to P6.6 design against those facts.
+**Objective:** know how Google Drive reports changes, how it serves and exports file bytes, what its auth, OAuth consent, refresh and quotas allow, and how Rift stages, commits and limits writes, so P6.1 to P6.9 design against those facts. Pass 3 adds how Composio and Nango model connected accounts, what Google requires to serve many users with Drive access, and Notion's public-integration OAuth.
 
 **Exit criteria:** every Drive rule used in P6.2 and P6.3 is cited to an official Google page retrieved on a stated date, every Rift rule used in P6.4 and P6.5 is cited to the Rift source or guide on this box, and every unverified item is a numbered blocker in the spec that uses it.
 
@@ -24,3 +24,6 @@ Status: **draft** (2026-12-01). Design only; nothing here is binding until Gabri
 | [`DRIVE_QUOTAS_AND_ERRORS.md`](DRIVE_QUOTAS_AND_ERRORS.md) | What request budget and error behaviour must the Drive source respect, and what is the right schedule floor? Feeds P6.3, P6.5 | **draft** (2026-12-01), docs only |
 | [`RIFT_WRITE_AND_COMMIT_MODEL.md`](RIFT_WRITE_AND_COMMIT_MODEL.md) | How do writes, commits, branches and roles work for an agent key? Feeds P6.4, P6.5 | **draft** (2026-12-01), Rift source and guide, no write run |
 | [`RIFT_LIMITS_AND_CHECKSUMS.md`](RIFT_LIMITS_AND_CHECKSUMS.md) | What size, path and checksum facts does Rift state, and what does it leave open? Feeds P6.4 | **draft** (2026-12-01), Rift source and guide, no write run |
+| [`CONNECTED_ACCOUNT_MODELS_COMPOSIO_NANGO.md`](CONNECTED_ACCOUNT_MODELS_COMPOSIO_NANGO.md) | How do Composio and Nango model integrations, connected accounts, end-user ids, connect flows and dead grants? Feeds P6.6, P6.7, P6.8 | **draft** (2026-12-01), official docs only |
+| [`GOOGLE_RESTRICTED_SCOPE_AND_SECURITY_ASSESSMENT.md`](GOOGLE_RESTRICTED_SCOPE_AND_SECURITY_ASSESSMENT.md) | What must a public service pass to use `drive.readonly`, what does `drive.file` with the Picker change, and when does a service account fit? Feeds P6.8, P6.9 | **draft** (2026-12-01), docs only |
+| [`NOTION_PUBLIC_INTEGRATION_OAUTH.md`](NOTION_PUBLIC_INTEGRATION_OAUTH.md) | What do Notion's authorization, refresh, revoke and webhook pages give a connected-account provider? Feeds P6.6, P6.8 | **draft** (2026-12-01), docs only |

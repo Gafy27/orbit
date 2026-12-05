@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { OrbitError } from './error.ts';
+import type { Reject } from './rejects.ts';
 import type { Json, Row } from './source.ts';
 
 // P4.1 D2. A connector answers six questions; the API source and the API client rely on nothing else.
@@ -49,6 +50,10 @@ export interface Step {
   counters?: Record<string, number>; // added to the run summary, such as credits_used (P4.1 D6)
   // P4.3 D3, D5: the run fails with this class. The source saves `state` first, so a dead handle is cleared (L1).
   failure?: { class: FailureClass; message: string };
+  // P4.4 D6: records the connector refuses, such as a relation the API truncated. The runner counts them as rejects (P3.1 D3).
+  rejected?: Reject[];
+  // P4.4 L2: the in-run position, handed to the next request of this run and never saved. Absent: nothing to resume.
+  page?: Json;
 }
 
 // A key that depends on settings. Declared as a method so it is checked bivariantly, like the other connector methods:
@@ -70,8 +75,13 @@ export interface Connector<S extends z.ZodType = z.ZodType> {
   headers?: Record<string, string>;
   // D5: a free request that proves the credential and the settings. `check` and dry runs send only this.
   probe(settings: z.output<S>): Request;
-  request(settings: z.output<S>, state: Json | null): Request;
-  read(settings: z.output<S>, state: Json | null, answer: Answer): Step;
+  // `page` is the in-run position from the last step (P4.4 L2); null at the start of a run.
+  request(settings: z.output<S>, state: Json | null, page?: Json | null): Request;
+  read(settings: z.output<S>, state: Json | null, answer: Answer, page?: Json | null): Step;
+  // P4.4 D6: the reason a probe answer is not usable, or null. `check` reports it as the source's reason.
+  probeProblem?(settings: z.output<S>, answer: Answer): string | null;
+  // P4.2 D8: every column the connector writes. The table must hold each of them, as it must hold a mapped column.
+  columns?(settings: z.output<S>): string[];
   // D6: the class of a non-success answer the connector knows better than the defaults in the client.
   classify?(answer: Answer): FailureClass | undefined;
   // P4.3 D4: the worst-case spend of one run, named by the connector (for example `worst_case_credits`). `check` prints it.

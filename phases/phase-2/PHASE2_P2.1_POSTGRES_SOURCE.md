@@ -1,6 +1,6 @@
 # P2.1: PostgreSQL batch source
 
-Status: **DRAFT** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
+Status: **DONE** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
 Depends on: [P1.1](../phase-1/PHASE1_P1.1_CORE_ARCHITECTURE_CONFIG_CLI.md) `Source`; [P1.3](../phase-1/PHASE1_P1.3_CHECKPOINTS_AND_FAILURES.md) checkpoint-after-ack.
 Research: [`indexing/SOURCE_LIBRARIES.md`](indexing/SOURCE_LIBRARIES.md).
 

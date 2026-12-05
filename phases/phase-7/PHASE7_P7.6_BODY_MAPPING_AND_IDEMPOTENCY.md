@@ -1,6 +1,6 @@
 # P7.6 Body shape, field mapping, limits, and idempotency
 
-**Status:** **DRAFT** (2026-12-01)
+**Status:** **DONE** (2026-12-01)
 **Kind:** Decision
 **Depends on:** P7.4, P7.5; P1.2 D3 (batch size and byte cap for the Cosmos connector, and why that connector sends no idempotency key); draft-ietf-httpapi-idempotency-key-header-09 (retrieved 2026-12-01)
 **Feeds:** P7.7

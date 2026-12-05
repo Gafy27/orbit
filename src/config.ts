@@ -2,10 +2,11 @@ import { readFileSync } from 'node:fs';
 import { Cron } from 'croner';
 import { parse } from 'yaml';
 import { z } from 'zod';
+import { connectSchema } from './connect.ts';
 import { configuredCollection } from './contract.ts';
 import { targetSchema } from './destination.ts';
 import { OrbitError } from './error.ts';
-import { credentialName, credentialSchema } from './grant.ts';
+import { integrationName, integrationSchema } from './providers.ts';
 import { SERVE_NAME } from './state.ts';
 import { sourceSchema } from './source.ts';
 
@@ -86,8 +87,10 @@ const config = z
     timezone: timezone.default('UTC'),
     default_interval: duration.optional(),
     default_schedule: cron.optional(),
-    // P6.6: a person's grant, named by its client's environment variables. `orbit auth NAME` consents to it once.
-    credentials: z.record(credentialName, credentialSchema).default({}),
+    // P6.7 D2: an OAuth client of a provider, named by its environment variables. `orbit auth NAME` consents to it once.
+    integrations: z.record(integrationName, integrationSchema).default({}),
+    // P6.8 D1: the hosted connect listener. Absent: none runs.
+    connect: connectSchema.optional(),
     jobs: z
       .array(job)
       .min(1)
@@ -97,15 +100,20 @@ const config = z
     message: 'set default_interval or default_schedule, not both',
     path: ['default_schedule'],
   })
-  // A Drive source reads with a grant, so the credential it names must be in `credentials` (P6.6).
+  // A Google source (Drive or Gmail) reads with a connected account (P6.6 D10). A `local:` account names an integration that
+  // must be in the config and be a Google one; a vault id (acct_) is checked against the vault at run time.
   .superRefine((c, ctx) => {
     c.jobs.forEach((j, i) => {
-      if (j.source.type === 'gdrive' && c.credentials[j.source.credential] === undefined) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `job '${j.name}': no credentials entry named '${j.source.credential}'`,
-          path: ['jobs', i, 'source', 'credential'],
-        });
+      if (!('account' in j.source) || j.source.account === undefined || !j.source.account.startsWith('local:')) return;
+      const name = j.source.account.slice('local:'.length);
+      const integ = c.integrations[name];
+      const path = ['jobs', i, 'source', 'account'];
+      // P6.9 D2: only the hosted connect flow shows the Picker, so a `local:` account has nothing picked.
+      if (j.source.type === 'gdrive' && j.source.picked) ctx.addIssue({ code: 'custom', message: `job '${j.name}': picked needs a hosted account (acct_), and ${j.source.account} is local`, path });
+      if (integ === undefined) {
+        ctx.addIssue({ code: 'custom', message: `job '${j.name}': no integrations entry named '${name}'`, path });
+      } else if (integ.provider !== 'google') {
+        ctx.addIssue({ code: 'custom', message: `job '${j.name}': integration '${name}' is ${integ.provider}, and a Drive or Gmail source needs a google one`, path });
       }
     });
   })

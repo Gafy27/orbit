@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
+import { startConnect, Outbox } from './connect.ts';
 import { loadConfig, loadSettings, requireEnv, type Env, type Job } from './config.ts';
 import { openDestination } from './destination.ts';
 import { OrbitError, toOrbitError } from './error.ts';
-import { consent } from './grant.ts';
+import { accountReport, consent, refreshIdle, type GrantDeps } from './grant.ts';
 import { checkJob, discoverJob, resetJob, runJob, type Ctx, type Log, type RunOpts } from './jobs.ts';
 import { floorWarnings } from './schedule.ts';
 import { realClock, serve, type Clock } from './serve.ts';
@@ -17,7 +18,7 @@ const usages = {
   check: '[JOB...]',
   reset: 'JOB --yes',
   serve: '[JOB...]',
-  auth: 'CREDENTIAL',
+  auth: 'INTEGRATION',
 } as const;
 type Command = keyof typeof usages;
 const USAGE = `usage: ${(Object.keys(usages) as Command[]).map((c) => `orbit ${c} ${usages[c]}`).join(' | ')}`;
@@ -78,23 +79,29 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
     if (dryRun && command !== 'run') throw new OrbitError('config', '--dry-run applies to orbit run only');
 
     const settings = loadSettings(env);
-    const { jobs, timezone, credentials } = loadConfig(settings.configPath);
+    const { jobs, timezone, integrations, connect } = loadConfig(settings.configPath);
+    // The seams a run shares: the state dir, the integrations, the log, the shutdown signal (P5.2) and the test hooks.
+    const stop = deps.stop ?? new AbortController().signal;
+    // P6.8 D7: a hosted account's status change is queued here; the connect listener, when it runs, sends it.
+    const outbox = new Outbox();
+    const grantDeps: GrantDeps = {
+      env,
+      stateDir: settings.stateDir,
+      integrations,
+      log,
+      stop,
+      fetch: deps.fetch,
+      retry: deps.retry,
+      notify: (change) => outbox.add(change),
+    };
 
     if (command === 'auth') {
-      const [credential, ...extra] = wanted;
-      const cfg = credential === undefined ? undefined : credentials[credential];
-      if (credential === undefined || extra.length > 0 || cfg === undefined) {
-        const known = Object.keys(credentials).join(', ') || 'none configured';
-        throw new OrbitError('config', `usage: orbit auth CREDENTIAL (one of: ${known})`);
+      const [name, ...extra] = wanted;
+      if (name === undefined || extra.length > 0 || integrations[name] === undefined) {
+        const known = Object.keys(integrations).join(', ') || 'none configured';
+        throw new OrbitError('config', `usage: orbit auth INTEGRATION (one of: ${known})`);
       }
-      await consent(credential, cfg, {
-        env,
-        log,
-        stateDir: settings.stateDir,
-        fetch: deps.fetch,
-        retry: deps.retry,
-        openUrl: deps.openUrl ?? openBrowser,
-      });
+      await consent(name, { ...grantDeps, openUrl: deps.openUrl ?? openBrowser });
       return 0;
     }
 
@@ -110,13 +117,16 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
       log,
       stateDir: settings.stateDir,
       openSource: deps.openSource ?? openSource,
-      sourceOpts: { stateDir: settings.stateDir, credentials, fetch: deps.fetch, retry: deps.retry },
+      sourceOpts: grantDeps,
       openDestination: deps.openDestination ?? openDestination,
       fetch: deps.fetch,
       retry: deps.retry,
     };
     if (command === 'check' || command === 'serve') {
       for (const w of floorWarnings(selected, timezone)) log({ event: 'warning', ...w });
+      // The accounts the jobs read with: each one's state, with no token and no label (P6.6 D7, D10).
+      const accounts = [...new Set(selected.flatMap((j) => ('account' in j.source && j.source.account !== undefined ? [j.source.account] : [])))];
+      if (accounts.length > 0) for (const line of accountReport(accounts, grantDeps)) log(line);
     }
 
     if (command === 'serve') {
@@ -125,14 +135,23 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
         if (job.cadence === null && wanted.includes(job.name)) log({ event: 'skipped', job: job.name, reason: 'manual' });
       }
       const release = acquireServeLock(ctx.stateDir);
+      let listener: Awaited<ReturnType<typeof startConnect>> | undefined;
       try {
+        // P6.8 D1: the connect listener runs only when the config names one; it never stops the jobs (P6.8 L5).
+        if (connect !== undefined) {
+          listener = await startConnect(connect, { env, stateDir: settings.stateDir, integrations, outbox, log, stop, fetch: deps.fetch });
+          log({ event: 'connect', listening: `${connect.bind}:${listener.port}` });
+        }
         await serve(selected, ctx, {
           timezone,
-          stop: deps.stop ?? new AbortController().signal, // never aborts until P5.2 adds the signal handling
+          stop, // never aborts until P5.2 adds the signal handling
           clock: deps.clock ?? realClock,
           random: deps.random,
+          // P6.6 D5: the daily check, when an integration is configured.
+          accounts: Object.keys(integrations).length > 0 ? () => refreshIdle(grantDeps) : undefined,
         });
       } finally {
+        await listener?.close();
         release();
       }
       return 0;

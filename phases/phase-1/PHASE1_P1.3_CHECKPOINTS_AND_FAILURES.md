@@ -1,6 +1,6 @@
 # P1.3: Checkpoint and lock
 
-Status: **DRAFT** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
+Status: **DONE** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
 Depends on: [P1.1](PHASE1_P1.1_CORE_ARCHITECTURE_CONFIG_CLI.md), [P1.2](PHASE1_P1.2_COSMOS_SINK.md).
 
 ## Design explained

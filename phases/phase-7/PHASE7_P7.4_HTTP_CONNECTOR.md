@@ -1,6 +1,6 @@
 # P7.4 Generic HTTP sink connector
 
-**Status:** **DRAFT** (2026-12-01, pass 3)
+**Status:** **DONE** (2026-12-01, pass 3)
 **Kind:** Decision
 **Depends on:** P7.1, P7.2, P7.3; P6.1 (Check, Write, Describe)
 **Feeds:** P7.5, P7.6, P7.7

@@ -1,6 +1,6 @@
 # P7.2 Catalog, collections, and sync modes
 
-**Status:** **DRAFT** (2026-12-01, pass 3)
+**Status:** **DONE** (2026-12-01, pass 3)
 **Kind:** Decision
 **Depends on:** P7.1 (generic core, required destination type); P6.1 (Check, Write, Describe); P1.3 (checkpoint after ack); P3.1 (rejects); P4.2 (API records and upsert); Airbyte Protocol and catalog guide, retrieved 2026-12-01
 **Feeds:** P7.3, P7.4; listed amendments to P1.1, P1.3, P4.2, P6.1

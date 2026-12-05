@@ -1,6 +1,6 @@
 # P1.2: Cosmos client
 
-Status: **DRAFT** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
+Status: **DONE** (pass 2, roasted 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
 Depends on: [P1.1](PHASE1_P1.1_CORE_ARCHITECTURE_CONFIG_CLI.md).
 Research: [`indexing/COSMOS_TABLE_API_READING.md`](indexing/COSMOS_TABLE_API_READING.md) ("To verify" list open).
 

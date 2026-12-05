@@ -31,7 +31,11 @@ export interface ServeOpts {
   stop: AbortSignal; // a shutdown request; P5.2 wires the signals to it
   clock?: Clock;
   random?: () => number;
+  accounts?: () => Promise<void>; // the daily account check (P6.6 D5); absent when no account is configured
 }
+
+// P6.6 D5: the account check runs once a day, from start, for as long as serve runs.
+const ACCOUNT_CHECK_MS = 24 * 60 * 60_000;
 
 type Scheduled = Job & { cadence: Cadence };
 
@@ -56,6 +60,7 @@ export async function serve(jobs: Job[], ctx: Ctx, opts: ServeOpts): Promise<voi
       throw e;
     }),
   );
+  if (opts.accounts) loops.push(dailyAccounts(opts.accounts, loopOpts));
   // With nothing scheduled, no timer keeps Node running, so hold one open until stop (P5.1 D2).
   const keepAlive = setInterval(() => undefined, MAX_TIMER_MS);
   const outcomes = await Promise.allSettled([untilStopped(stop), ...loops]).finally(() => clearInterval(keepAlive));
@@ -90,6 +95,15 @@ async function scheduleJob(job: Scheduled, ctx: Ctx, o: LoopOpts): Promise<void>
       return;
     }
     due = at.getTime();
+  }
+}
+
+// The account check does not raise (grant.ts refreshIdle logs its failures), so one bad account cannot stop serve.
+async function dailyAccounts(check: () => Promise<void>, o: LoopOpts): Promise<void> {
+  for (;;) {
+    await check();
+    await o.clock.sleep(ACCOUNT_CHECK_MS, o.stop);
+    if (o.stop.aborted) return;
   }
 }
 

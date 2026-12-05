@@ -1,6 +1,6 @@
 # P7.5 Endpoint, path templating, and authentication
 
-**Status:** **DRAFT** (2026-12-01)
+**Status:** **DONE** (2026-12-01)
 **Kind:** Decision
 **Depends on:** P7.4 (HTTP connector); P6.6 (token provider: Get, Recover, Check, Auth); RFC 6749 section 4.4 (client credentials, retrieved 2026-12-01); RFC 7617 (HTTP Basic)
 **Feeds:** P7.6, P7.7; listed amendment to P6.6

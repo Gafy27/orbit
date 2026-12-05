@@ -42,8 +42,8 @@ environment variables:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ORBIT_CONFIG` | `orbit.config.yaml` | The job file. |
-| `ORBIT_STATE_DIR` | `.orbit` | Checkpoints, rejected-row logs, work files and encrypted credentials. |
-| `ORBIT_TOKEN_KEY` | none | A 32-byte key, base64-encoded, that encrypts stored credentials. Required only for `orbit auth`. Create one with `openssl rand -base64 32`. |
+| `ORBIT_STATE_DIR` | `.orbit` | Checkpoints, rejected-row logs, work files and encrypted accounts. |
+| `ORBIT_TOKEN_KEYS` | none | A JSON array of `{"kid": "...", "key": "..."}`; each key is 32 random bytes, base64-encoded, and encrypts stored accounts. The first key encrypts; the others only decrypt. To rotate, put a new key first and keep the old one: each account is sealed under the new key on its next save, and an idle one is saved by the daily check under `orbit serve`. Then remove the old key. Required for `orbit auth` and for any job that reads with an account. Create a key with `openssl rand -base64 32`. |
 
 ## Commands
 
@@ -74,7 +74,7 @@ The config is one YAML file. It has three top-level keys, plus optional defaults
 ```yaml
 timezone: UTC              # used to read cron expressions
 default_interval: 30m      # default schedule for jobs that set neither interval nor schedule
-credentials: {}            # OAuth grants, named here and consented to with `orbit auth`
+integrations: {}           # OAuth clients, named here and consented to with `orbit auth INTEGRATION`
 jobs:
   - name: customers
     source:
@@ -138,6 +138,7 @@ Each connector is selected by its `type`. The connector modules live in `src/sou
 | Source | `s3` | Objects in an S3-compatible bucket, in `csv` or `jsonl` format. |
 | Source | `api` | Records from an HTTP API, read through a connector with its own settings. |
 | Source | `gdrive` | A cloud folder or shared drive, read through a stored OAuth grant. Read-only. |
+| Source | `gmail` | A mailbox, or the messages a search selects, read through a stored OAuth grant. One row per message. Full refresh. |
 | Destination | `http` | Sends records to an HTTP endpoint, with retries, idempotency and configurable success codes. |
 | Destination | (table API, file store) | Connectors for a table-based API and for a versioned file store. Each has its own settings, documented in its module. |
 
@@ -227,26 +228,43 @@ node --env-file=.env /path/to/orbit/src/orbit.ts serve
 
 Set `ORBIT_CONFIG` and `ORBIT_STATE_DIR` to the deployment paths. Docker is the setup the repository includes.
 
-## Credentials and OAuth
+## Integrations and OAuth accounts
 
-Some sources read with a grant from a provider, not with a static key. Declare the credential in the config:
+Some sources read with a person's grant from a provider, not with a static key. Declare the OAuth client (an integration) in the config:
 
 ```yaml
-credentials:
+integrations:
   drive:
-    provider: gdrive
+    provider: google
     client_id_env: GOOGLE_CLIENT_ID
     client_secret_env: GOOGLE_CLIENT_SECRET
     scopes: [https://www.googleapis.com/auth/drive.readonly]
 ```
 
-Then consent once, on a machine with a browser:
+Then consent once, on a machine with a browser. This creates the account `local:drive`, and a source names it with `account: local:drive`:
 
 ```bash
 node --env-file=.env src/orbit.ts auth drive
 ```
 
-Orbit stores the grant encrypted in the state directory, and it renews the access token itself. Set `ORBIT_TOKEN_KEY` first.
+Orbit stores the account encrypted in the state directory, renews its access token itself, and checks each account once a day under `orbit serve`. A refused refresh marks the account dead: its jobs fail with class `auth` and say how to reconnect; the others keep running. Set `ORBIT_TOKEN_KEYS` first. Notion is the other provider (`provider: notion`, with `client_secret_env`); it has no scopes.
+
+A Gmail source reads with its own integration. `gmail.readonly` is a restricted scope, so the integration stays personal (the default audience):
+
+```yaml
+integrations:
+  mail:
+    provider: google
+    client_id_env: GOOGLE_CLIENT_ID
+    client_secret_env: GOOGLE_CLIENT_SECRET
+    scopes: [https://www.googleapis.com/auth/gmail.readonly]
+jobs:
+  - name: inbox
+    source: { type: gmail, account: local:mail, query: "in:inbox -category:promotions" }
+    target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: mail }
+```
+
+`orbit auth mail` consents once and creates `local:mail`. Each message is a row keyed by `id`, with `date`, `from`, `to`, `cc`, `subject`, `labels`, `snippet`, `body_text` (plain text, or the HTML with its markup removed), `attachments` (file names only) and `size_bytes`. Every run reads the whole selection, one request per message, so keep the schedule long: the source's floor is 60 seconds.
 Keep the state directory private.
 
 ## Operating notes

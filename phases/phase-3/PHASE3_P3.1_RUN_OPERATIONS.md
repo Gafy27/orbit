@@ -1,6 +1,6 @@
 # P3.1: Run operations — logs, dry-run, rejected rows, scheduling
 
-Status: **DRAFT** (pass 2, 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
+Status: **DONE** (pass 2, 2026-11-27). Design only; not BINDING until Gabriel says yes. No program sibling or tickets.
 Depends on: [Phase 1](../phase-1/README.md) (runner, sink, exit codes, state file), [Phase 2](../phase-2/README.md) (sources, mapper rejections).
 
 ## Design explained

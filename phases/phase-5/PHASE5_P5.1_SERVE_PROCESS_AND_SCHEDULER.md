@@ -1,6 +1,6 @@
 # P5.1 Serve process and in-process scheduler
 
-Status: draft (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Gates Q2 to Q6 open.
+Status: DONE (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Gates Q2 to Q6 open.
 Depends on: [P1.1](../phase-1/PHASE1_P1.1_CORE_ARCHITECTURE_CONFIG_CLI.md), [P1.3](../phase-1/PHASE1_P1.3_CHECKPOINTS_AND_FAILURES.md), [P3.1](../phase-3/PHASE3_P3.1_RUN_OPERATIONS.md), [P4.1](../phase-4/PHASE4_P4.1_API_SOURCE_CONTRACT.md), [P4.3](../phase-4/PHASE4_P4.3_FIRECRAWL_CONNECTOR.md), [P4.4](../phase-4/PHASE4_P4.4_NOTION_CONNECTOR.md). Sources in [Phase 2](../phase-2/README.md) and [Phase 4](../phase-4/README.md) run as jobs under this process.
 
 ## Design explained

@@ -1,6 +1,6 @@
 # P7.7 Status classification, retry, rejects, and checkpoint
 
-**Status:** **DRAFT** (2026-12-01)
+**Status:** **DONE** (2026-12-01)
 **Kind:** Decision
 **Depends on:** P7.4, P7.5, P7.6; P1.3 D2 (checkpoint after ack); P3.1 (rejects folder, stop or skip, max_rejects); RFC 9110 sections 10.2.3 and 15.3; RFC 6585 section 4 (429)
 **Feeds:** listed amendments to P1.1 and P6.1

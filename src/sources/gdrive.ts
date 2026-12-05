@@ -7,29 +7,32 @@ import { z } from 'zod';
 import type { Env, Job } from '../config.ts';
 import { sourceCollection, type SourceCollection } from '../contract.ts';
 import { OrbitError, safeJson } from '../error.ts';
-import { credentialName, grantCredential } from '../grant.ts';
+import { accountCredential, reconnect } from '../grant.ts';
 import { httpClient, parseRetryAfter, type Reply, type Step } from '../http.ts';
+import { accountRef } from '../providers.ts';
 import type { Reject } from '../rejects.ts';
 import { storedCursor } from '../state.ts';
+import { openVault } from '../vault.ts';
 import type { Batch, FileChange, FileItem, Json, Source, SourceOpts } from '../source.ts';
 
-// P6.2 / P6.3: a Google Drive folder tree (or one shared drive) as file batches (P6.1 D5). Read-only: the grant asks for
-// `drive.readonly` (P6.2 D7). Each run lists the whole tree and compares it with the cursor: a file is new, moved,
-// changed or gone. Bytes go to a work folder under the state dir and are deleted once their batch is acknowledged.
+// P6.2 / P6.3: a Google Drive folder tree (or one shared drive) as file batches (P6.1 D5). Read-only: a folder or a shared
+// drive needs `drive.readonly` (P6.2 D7); `picked` reads the files a person chose in Google's Picker, which `drive.file` allows
+// (P6.9 D2). Each run lists the whole selection and compares it with the cursor: a file is new, moved, changed or gone. Bytes go to a work folder under the state dir and are deleted once their batch is acknowledged.
 
 // ---- settings -------------------------------------------------------------------------------------------------------
 
 export const gdriveSettings = z
   .strictObject({
     type: z.literal('gdrive'),
-    // The name of a `credentials:` entry (P6.6). `orbit auth <credential>` consents to it once.
-    credential: credentialName,
+    // The connected account that reads (P6.7 D10): `local:<integration>` after `orbit auth <integration>`, or a vault id.
+    account: accountRef,
     folder_id: z.string().min(1).optional(), // a folder's tree; "root" names My Drive
     shared_drive_id: z.string().min(1).optional(), // a whole shared drive
+    picked: z.literal(true).optional(), // the files the account's person picked (P6.9 D2); a hosted account only
     recursive: z.boolean().default(true), // false: the root's own files and no subfolders
   })
-  .refine((s) => (s.folder_id === undefined) !== (s.shared_drive_id === undefined), {
-    message: 'set folder_id or shared_drive_id, exactly one (P6.2 D3)',
+  .refine((s) => [s.folder_id, s.shared_drive_id, s.picked].filter((x) => x !== undefined).length === 1, {
+    message: 'set folder_id, shared_drive_id or picked, exactly one (P6.2 D3, P6.9 D2)',
     path: ['folder_id'],
   });
 export type GdriveConfig = z.output<typeof gdriveSettings>;
@@ -54,26 +57,22 @@ const EXPORTS: Record<string, { mime: string; ext: string }> = {
 const FILES_PER_BATCH = 100;
 // A download or export may take minutes; a reply that never finishes is still cut.
 const TRANSFER_TIMEOUT_MS = 10 * 60_000;
-const FILE_FIELDS = 'nextPageToken,files(id,name,mimeType,md5Checksum,version,capabilities/canDownload)';
+const NODE_FIELDS = 'id,name,mimeType,md5Checksum,version,capabilities/canDownload';
+const FILE_FIELDS = `nextPageToken,files(${NODE_FIELDS})`;
 
 // ---- wire shapes ----------------------------------------------------------------------------------------------------
 
-const listed = z.object({
-  nextPageToken: z.string().optional(),
-  files: z
-    .array(
-      z.looseObject({
-        id: z.string().min(1),
-        name: z.string(),
-        mimeType: z.string().min(1),
-        md5Checksum: z.string().optional(),
-        version: z.string().optional(),
-        capabilities: z.looseObject({ canDownload: z.boolean().optional() }).optional(),
-      }),
-    )
-    .default([]),
+const node = z.looseObject({
+  id: z.string().min(1),
+  name: z.string(),
+  mimeType: z.string().min(1),
+  md5Checksum: z.string().optional(),
+  version: z.string().optional(),
+  trashed: z.boolean().optional(), // asked for only when a file is read by id: a listing already leaves trash out
+  capabilities: z.looseObject({ canDownload: z.boolean().optional() }).optional(),
 });
-type Node = z.output<typeof listed>['files'][number];
+type Node = z.output<typeof node>;
+const listed = z.object({ nextPageToken: z.string().optional(), files: z.array(node).default([]) });
 const rootReply = z.looseObject({ mimeType: z.string().optional() });
 
 // The cursor: for each file id, the path it was last written to and its signature (version and checksum). A file that
@@ -115,9 +114,16 @@ type Planned = { kind: 'gone'; id: string; path: string } | { kind: 'put'; live:
 // ---- the source -----------------------------------------------------------------------------------------------------
 
 export function gdriveSource(job: Job, cfg: GdriveConfig, env: Env, opts: SourceOpts): Source {
-  const creds = opts.credentials[cfg.credential];
-  if (creds === undefined) throw new OrbitError('config', `job '${job.name}': no credentials entry named '${cfg.credential}'`);
-  const cred = grantCredential(cfg.credential, creds, { env, stateDir: opts.stateDir, fetch: opts.fetch, retry: opts.retry });
+  // P6.6 D1: the token provider renews the account's grant; this source never sees a refresh token.
+  const cred = accountCredential(cfg.account, {
+    env,
+    stateDir: opts.stateDir,
+    integrations: opts.integrations,
+    log: opts.log,
+    stop: opts.stop,
+    fetch: opts.fetch,
+    retry: opts.retry,
+  });
   const http = httpClient({ label: `${job.name} (gdrive)`, fetch: opts.fetch, retry: opts.retry });
   const fetchFn = opts.fetch ?? fetch;
   const rootId = cfg.folder_id ?? cfg.shared_drive_id ?? ''; // the schema makes exactly one of them set
@@ -129,12 +135,13 @@ export function gdriveSource(job: Job, cfg: GdriveConfig, env: Env, opts: Source
     files_exported: 0,
     skipped_shortcut: 0,
     skipped_unsupported: 0,
+    skipped_folder: 0, // picked mode only: what a picked folder exposes is not known (P6.9 B-16)
   };
 
   const driveError = (what: string, r: Reply): OrbitError =>
     r.status === 401
-      ? new OrbitError('auth', `${what}: Drive refused the grant. Run: orbit auth ${cfg.credential}`, {
-          details: { class: 'auth', credential: cfg.credential, command: `orbit auth ${cfg.credential}` },
+      ? new OrbitError('auth', `${what}: Drive refused the grant of account ${cfg.account}. ${reconnect(cfg.account).text}`, {
+          details: { class: 'auth', account: cfg.account, command: reconnect(cfg.account).command },
         })
       : new OrbitError('source', `${what}: Drive answered ${r.status || r.error || 'no reply'}`, {
           details: { class: r.status === 403 ? 'forbidden' : 'upstream', status: r.status },
@@ -182,6 +189,7 @@ export function gdriveSource(job: Job, cfg: GdriveConfig, env: Env, opts: Source
 
   // The root must exist and be reachable with this grant (P6.2 D6). Returns why it cannot be read, or null.
   async function rootReason(): Promise<string | null> {
+    if (cfg.picked) return pickedIds().length === 0 ? `${cfg.account} has no picked files; the person picks them when connecting` : null;
     const url =
       cfg.shared_drive_id !== undefined
         ? `${API}/drives/${encodeURIComponent(cfg.shared_drive_id)}?fields=id,name`
@@ -233,28 +241,67 @@ export function gdriveSource(job: Job, cfg: GdriveConfig, env: Env, opts: Source
           if (cfg.recursive) queue.push({ id: n.id, path: [...at.path, segment(n.name)] });
           continue;
         }
-        if (n.mimeType === SHORTCUT) {
-          counters.skipped_shortcut++;
-          continue;
-        }
-        const native = n.mimeType.startsWith(GOOGLE_NATIVE);
-        const exp = EXPORTS[n.mimeType];
-        if (native && exp === undefined) {
-          counters.skipped_unsupported++;
-          continue;
-        }
-        counters.files_listed++;
-        const name = exp === undefined ? n.name : `${n.name}${exp.ext}`;
-        found.push({
-          id: n.id,
-          path: [...at.path, segment(name)].join('/'),
-          sig: sigOf(n),
-          canDownload: n.capabilities?.canDownload !== false,
-          ...(exp && { export: exp }),
-        });
+        const f = file(n, at.path);
+        if (f !== undefined) found.push(f);
       }
     }
-    // Paths must be unique across the whole run, not only within a batch (the sink checks one batch at a time).
+    return found;
+  }
+
+  // The files a person picked (P6.9 D2, L3): this account's selection and no other. A file Drive no longer shows to the app
+  // (deleted, unshared, or access removed) is simply not live, so the sink drops it like any file that left a folder.
+  async function pickedTree(): Promise<Live[]> {
+    const found: Live[] = [];
+    for (const id of pickedIds()) {
+      const q = new URLSearchParams({ fields: `${NODE_FIELDS},trashed`, supportsAllDrives: 'true' });
+      const r = await call(`get ${id}`, `${API}/files/${encodeURIComponent(id)}?${q}`);
+      if (r.status === 404) continue;
+      if (!r.ok) throw driveError(`reading ${id}`, r);
+      const parsed = node.safeParse(safeJson(r.text));
+      if (!parsed.success) throw new OrbitError('source', `reading ${id}: Drive's reply has an unexpected shape`);
+      const n = parsed.data;
+      if (n.trashed === true) continue;
+      if (n.mimeType === FOLDER) {
+        counters.skipped_folder++;
+        continue;
+      }
+      const f = file(n, []);
+      if (f !== undefined) found.push(f);
+    }
+    return found;
+  }
+
+  // The selection stored for this account. A vanished account is an error, never an empty selection: that would drop every file.
+  function pickedIds(): string[] {
+    const a = openVault(opts.stateDir, env).read(cfg.account);
+    if (a === undefined) throw new OrbitError('config', `no connected account ${cfg.account}. ${reconnect(cfg.account).text}`);
+    return a.selection ?? [];
+  }
+
+  // One Drive node as a file to sync under `dir`, or undefined when it is skipped and counted (P6.2 D4, P6.3 D6).
+  function file(n: Node, dir: string[]): Live | undefined {
+    if (n.mimeType === SHORTCUT) {
+      counters.skipped_shortcut++;
+      return undefined;
+    }
+    const exp = EXPORTS[n.mimeType];
+    if (n.mimeType.startsWith(GOOGLE_NATIVE) && exp === undefined) {
+      counters.skipped_unsupported++;
+      return undefined;
+    }
+    counters.files_listed++;
+    const name = exp === undefined ? n.name : `${n.name}${exp.ext}`;
+    return {
+      id: n.id,
+      path: [...dir, segment(name)].join('/'),
+      sig: sigOf(n),
+      canDownload: n.capabilities?.canDownload !== false,
+      ...(exp && { export: exp }),
+    };
+  }
+
+  // Paths must be unique across the whole run, not only within a batch (the sink checks one batch at a time).
+  function unique(found: Live[]): Live[] {
     found.sort((a, b) => a.path.localeCompare(b.path) || a.id.localeCompare(b.id));
     const taken = new Set<string>();
     for (const f of found) {
@@ -307,7 +354,7 @@ export function gdriveSource(job: Job, cfg: GdriveConfig, env: Env, opts: Source
         await mkdir(work, { recursive: true, mode: 0o700 });
       }
       try {
-        const plan = planFor(prior, await walk());
+        const plan = planFor(prior, unique(cfg.picked ? await pickedTree() : await walk()));
         const state: Record<string, Entry> = { ...prior };
         let files: FileItem[] = [];
         let rejected: Reject[] = [];

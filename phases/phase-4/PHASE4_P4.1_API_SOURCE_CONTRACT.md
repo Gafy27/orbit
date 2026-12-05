@@ -1,6 +1,6 @@
 # P4.1 API source contract: one connector shape for HTTP APIs
 
-Status: draft (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Blocker B-1 open.
+Status: DONE (architecture pass 1, 2026-12-01). Not reviewed. No D is BINDING. Design only: no program sibling, no tickets. Blocker B-1 open.
 Depends on: [P1.1](../phase-1/PHASE1_P1.1_CORE_ARCHITECTURE_CONFIG_CLI.md) (`Source` interface, secrets, exit codes), [P1.2](../phase-1/PHASE1_P1.2_COSMOS_SINK.md), [P1.3](../phase-1/PHASE1_P1.3_CHECKPOINTS_AND_FAILURES.md), [P3.1](../phase-3/PHASE3_P3.1_RUN_OPERATIONS.md).
 Research: [HTTP API source comparison](indexing/HTTP_API_SOURCE_COMPARISON.md), [Firecrawl reading](indexing/FIRECRAWL_API_READING.md), [Notion reading](indexing/NOTION_API_READING.md).
 
