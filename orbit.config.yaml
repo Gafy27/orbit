@@ -12,6 +12,11 @@ integrations:
     client_id_env: GOOGLE_CLIENT_ID
     client_secret_env: GOOGLE_CLIENT_SECRET
     scopes: [https://www.googleapis.com/auth/spreadsheets.readonly, openid, https://www.googleapis.com/auth/userinfo.email]
+  gmail:
+    provider: google
+    client_id_env: GOOGLE_CLIENT_ID
+    client_secret_env: GOOGLE_CLIENT_SECRET
+    scopes: [https://www.googleapis.com/auth/gmail.readonly]
 jobs:
   - name: workspaces
     source: { type: postgres, dsn_env: RIFT_SUPABASE, table: public.workspaces, key: [id] }
@@ -106,3 +111,132 @@ jobs:
           Added: added
         key: [company, role]
     target: { type: cosmos, base_url: http://127.0.0.1:8080, org: rift, table: iris_new_york_1 }
+
+  # Postgres agentbase schema (RIFT_SUPABASE) into the Cosmos agentbase org (COSMOS_URL, admin token). One job per table,
+  # scheduled every hour under orbit serve. Run one by hand: orbit run agentbase_<table>.
+  # connector_usage and model_usage have no primary key; their keys are composite and unique in current data.
+  - name: agentbase_agent_versions
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.agent_versions, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: agent_versions, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_agents
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.agents, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: agents, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_api_keys
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.api_keys, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: api_keys, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_audit_log
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.audit_log, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: audit_log, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_connections
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.connections, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: connections, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_connector_usage
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.connector_usage, key: [message_id,created_at,connector,operation] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: connector_usage, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_device_commands
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.device_commands, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: device_commands, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_devices
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.devices, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: devices, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_events
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.events, key: [session_id,seq] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: events, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_image_builds
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.image_builds, key: [org_id,provider,connection,image] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: image_builds, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_invites
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.invites, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: invites, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_login_throttle
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.login_throttle, key: [key] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: login_throttle, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_machines
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.machines, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: machines, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_memberships
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.memberships, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: memberships, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_messages
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.messages, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: messages, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_model_keys
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.model_keys, key: [org_id,provider] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: model_keys, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_model_tokens
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.model_tokens, key: [token_hash] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: model_tokens, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_model_usage
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.model_usage, key: [message_id,created_at,provider,route] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: model_usage, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_models
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.models, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: models, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_orgs
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.orgs, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: orgs, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_sandbox_connections
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.sandbox_connections, columns: [org_id, provider, name, created_at, updated_at], key: [org_id,provider,name] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: sandbox_connections, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_sessions
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.sessions, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: sessions, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_subscriptions
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.subscriptions, columns: [user_id, provider, expires_at, created_at], key: [user_id,provider] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: subscriptions, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_tokens
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.tokens, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: tokens, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
+  - name: agentbase_users
+    interval: 1h
+    source: { type: postgres, dsn_env: RIFT_SUPABASE, table: agentbase.users, key: [id] }
+    target: { type: cosmos, base_url: https://engineapi.duckdns.org, org: agentbase, table: users, token_env: COSMOS_TABLE_API_ADMIN_TOKEN }
+
