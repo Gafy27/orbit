@@ -8,8 +8,8 @@ import { loadConfig, type Job } from '../src/config.ts';
 import { OrbitError } from '../src/error.ts';
 import { consent } from '../src/grant.ts';
 import { httpClient } from '../src/http.ts';
-import { adapters, integrationSchema, type Integration } from '../src/providers.ts';
-import { gmailSettings, gmailSource } from '../src/sources/gmail.ts';
+import { integrationSchema, providerOf, type Integration } from '../src/providers.ts';
+import { gmailSettings, gmailSource } from '../src/adapters/google/gmail.ts';
 import type { Batch, Source } from '../src/source.ts';
 import { openVault } from '../src/vault.ts';
 
@@ -301,11 +301,11 @@ describe('a consent with only Gmail scopes (the subject is the mailbox address)'
   it('a Drive grant still names its subject by the permission id', async () => {
     const fake = fakeGoogle();
     const http = httpClient({ label: 'test', fetch: fake.fetch, retry: fastRetry });
-    assert.deepEqual(await adapters.google.subject(http, { access_token: 'at' }, [DRIVE]), {
+    assert.deepEqual(await providerOf('google').subject(http, { access_token: 'at' }, [DRIVE]), {
       ok: true,
       value: { id: 'perm-1', label: 'me@example.test' },
     });
-    assert.deepEqual(await adapters.google.subject(http, { access_token: 'at' }, [GMAIL]), {
+    assert.deepEqual(await providerOf('google').subject(http, { access_token: 'at' }, [GMAIL]), {
       ok: true,
       value: { id: 'me@example.test', label: 'me@example.test' },
     });

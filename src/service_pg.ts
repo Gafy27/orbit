@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { Json } from './source.ts';
 import { OrbitError } from './error.ts';
 import { bodyOf, type Document, RESOURCE_KINDS, RESOURCES, type Resource, specHash } from './manifest.ts';
-import { API_KEY_SCOPES, identifier, RUN_FINAL } from './service_schema.ts';
+import { ACCOUNT_VISIBILITY, API_KEY_SCOPES, identifier, RUN_FINAL } from './service_schema.ts';
 import { DEFAULT_SCHEMA, schemaName } from './vault_pg.ts';
 
 // P8.1 D2–D5: the service's data access. Every function takes the tenant id, which the caller took from its authenticated key,
@@ -70,11 +70,11 @@ export function documentOf(resource: Resource, row: Row): Document {
     name,
     spec: {
       provider: row.provider,
-      mode: row.mode,
       client_id: row.client_id,
       client_secret: { secret: row.client_secret },
       scopes: row.scopes,
       redirect_uris: row.redirect_uris,
+      allow_tenant_shared: row.allow_tenant_shared,
     },
   } as Document;
 }
@@ -95,11 +95,11 @@ function columnsOf(d: Document): { table: Table; cols: Record<string, unknown> }
         table: 'integrations',
         cols: {
           provider: d.spec.provider,
-          mode: d.spec.mode,
           client_id: d.spec.client_id,
           client_secret: d.spec.client_secret.secret,
           scopes: d.spec.scopes,
           redirect_uris: d.spec.redirect_uris,
+          allow_tenant_shared: d.spec.allow_tenant_shared,
         },
       };
   }
@@ -122,6 +122,7 @@ const attempt = z.object({
   integration: z.string(),
   owner: z.string(),
   redirect_to: z.string(),
+  visibility: z.enum(ACCOUNT_VISIBILITY),
   verifier_blob: z.instanceof(Buffer).nullable(),
 });
 export type Attempt = z.output<typeof attempt>;
@@ -130,6 +131,8 @@ const accountView = z.object({
   id: z.string(),
   integration: z.string(),
   owner: z.string(),
+  visibility: z.enum(ACCOUNT_VISIBILITY),
+  connected_by: z.string().nullable(), // audit: the member who connected it. Never used for access (P8.7 D2)
   subject_id: z.string(),
   subject_label: z.string(),
   scopes: z.array(z.string()),
@@ -139,7 +142,7 @@ const accountView = z.object({
   refreshed_at: z.date(),
 });
 export type AccountView = z.output<typeof accountView>;
-const ACCOUNT_COLUMNS = 'id, integration, owner, subject_id, subject_label, scopes, status, reason, connected_at, refreshed_at';
+const ACCOUNT_COLUMNS = `id, integration, owner, visibility, connected_by, subject_id, subject_label, scopes, status, reason, connected_at, refreshed_at`;
 
 const syncRow = z.object({
   name: z.string(),
@@ -432,10 +435,13 @@ export function serviceStore(c: Db, schema: string = DEFAULT_SCHEMA) {
     },
 
     // ---- P8.5 D1: a connect token is kept as its hash. Its owner, integration and return address are fixed when it is minted.
-    async insertConnectToken(tenant: string, v: { token_hash: string; owner: string; integration: string; redirect_to: string; expires_at: Date }) {
+    async insertConnectToken(
+      tenant: string,
+      v: { token_hash: string; owner: string; integration: string; visibility: string; redirect_to: string; expires_at: Date },
+    ) {
       await c.query(
-        `insert into ${t('connect_tokens')} (tenant_id, token_hash, owner, integration, redirect_to, expires_at) values ($1, $2, $3, $4, $5, $6)`,
-        [uuid.parse(tenant), v.token_hash, v.owner, v.integration, v.redirect_to, v.expires_at],
+        `insert into ${t('connect_tokens')} (tenant_id, token_hash, owner, integration, visibility, redirect_to, expires_at) values ($1, $2, $3, $4, $5, $6, $7)`,
+        [uuid.parse(tenant), v.token_hash, v.owner, v.integration, v.visibility, v.redirect_to, v.expires_at],
       );
     },
 
@@ -468,7 +474,7 @@ export function serviceStore(c: Db, schema: string = DEFAULT_SCHEMA) {
          from ${t('connect_tokens')} k
          where k.id = a.connect_token_id and a.state_hash = $1 and a.browser_hash = $2
            and a.state = 'pending' and a.claimed_at is null and a.expires_at > now()
-         returning a.id, a.tenant_id, a.integration, a.verifier_blob, k.owner, k.redirect_to`,
+         returning a.id, a.tenant_id, a.integration, a.verifier_blob, k.owner, k.redirect_to, k.visibility`,
         [stateHash, browserHash],
       );
       return r.rows.length === 0 ? null : attempt.parse(r.rows[0]);
@@ -496,32 +502,69 @@ export function serviceStore(c: Db, schema: string = DEFAULT_SCHEMA) {
     // A consent for a subject this owner already has joins that account (P6.8 D3). `null` means the id changed under us: retry.
     async upsertAccount(
       tenant: string,
-      v: { id: string; integration: string; owner: string; subject_id: string; subject_label: string; scopes: string[]; key_id: string; token_blob: Buffer },
+      v: {
+        id: string;
+        integration: string;
+        owner: string;
+        visibility: string;
+        connected_by: string;
+        subject_id: string;
+        subject_label: string;
+        scopes: string[];
+        key_id: string;
+        token_blob: Buffer;
+      },
     ): Promise<{ id: string; created: boolean } | null> {
       const r = await c.query(
-        `insert into ${t('accounts')} (id, tenant_id, integration, owner, subject_id, subject_label, scopes, status, key_id, token_blob, version, connected_at, refreshed_at)
-         values ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, 1, now(), now())
+        `insert into ${t('accounts')} (id, tenant_id, integration, owner, visibility, connected_by, subject_id, subject_label, scopes, status, key_id, token_blob, version, connected_at, refreshed_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $11, 1, now(), now())
          on conflict (tenant_id, integration, owner, subject_id) do update set
            subject_label = excluded.subject_label, scopes = excluded.scopes, status = 'active', reason = null,
-           key_id = excluded.key_id, token_blob = excluded.token_blob, version = accounts.version + 1, refreshed_at = now()
+           connected_by = excluded.connected_by, key_id = excluded.key_id, token_blob = excluded.token_blob,
+           version = accounts.version + 1, refreshed_at = now()
          where accounts.id = excluded.id
          returning id, (xmax = 0) as created`,
-        [v.id, uuid.parse(tenant), v.integration, v.owner, v.subject_id, v.subject_label, v.scopes, v.key_id, v.token_blob],
+        [v.id, uuid.parse(tenant), v.integration, v.owner, v.visibility, v.connected_by, v.subject_id, v.subject_label, v.scopes, v.key_id, v.token_blob],
       );
       return r.rows.length === 0 ? null : z.object({ id: z.string(), created: z.boolean() }).parse(r.rows[0]);
     },
 
-    async getAccount(tenant: string, id: string): Promise<AccountView | null> {
-      const r = await c.query(`select ${ACCOUNT_COLUMNS} from ${t('accounts')} where tenant_id = $1 and id = $2`, [uuid.parse(tenant), id]);
+    // P8.7 D3: an account this owner may use: its own, or any the tenant shares. `owner` null is the whole tenant (an admin key).
+    async getAccount(tenant: string, id: string, owner: string | null): Promise<AccountView | null> {
+      const r = await c.query(
+        `select ${ACCOUNT_COLUMNS} from ${t('accounts')}
+         where tenant_id = $1 and id = $2 and ($3::text is null or owner = $3 or visibility = 'tenant')`,
+        [uuid.parse(tenant), id, owner],
+      );
       return r.rows.length === 0 ? null : accountView.parse(r.rows[0]);
     },
 
-    async listAccounts(tenant: string, owner: string): Promise<AccountView[]> {
-      const r = await c.query(`select ${ACCOUNT_COLUMNS} from ${t('accounts')} where tenant_id = $1 and owner = $2 order by connected_at, id`, [
+    async listAccounts(tenant: string, owner: string | null): Promise<AccountView[]> {
+      const r = await c.query(
+        `select ${ACCOUNT_COLUMNS} from ${t('accounts')}
+         where tenant_id = $1 and ($2::text is null or owner = $2 or visibility = 'tenant') order by connected_at, id`,
+        [uuid.parse(tenant), owner],
+      );
+      return z.array(accountView).parse(r.rows);
+    },
+
+    // P8.7 D5: a removed member leaves the tenant's shared accounts, which stay. Returns how many lost their connector.
+    async unlinkConnector(tenant: string, owner: string): Promise<number> {
+      const r = await c.query(`update ${t('accounts')} set connected_by = null where tenant_id = $1 and visibility = 'tenant' and connected_by = $2`, [
         uuid.parse(tenant),
         owner,
       ]);
-      return z.array(accountView).parse(r.rows);
+      return r.rowCount ?? 0;
+    },
+
+    // P8.7 D5: a removed member's syncs stop, all of them, with the reason a deleted account gives. Returns how many stopped.
+    async pauseOwnerSyncs(tenant: string, owner: string): Promise<number> {
+      const r = await c.query(
+        `update ${t('jobs')} set enabled = false, paused_reason = 'account_deleted', next_run_at = null, updated_at = now()
+         where tenant_id = $1 and owner = $2 and enabled`,
+        [uuid.parse(tenant), owner],
+      );
+      return r.rowCount ?? 0;
     },
 
     // The sealed refresh token and its key id, for the revoke only. Never returned by a route.
@@ -546,10 +589,10 @@ export function serviceStore(c: Db, schema: string = DEFAULT_SCHEMA) {
            returning name),
          unlinked as (
            update ${t('connections')} set account_id = null, updated_at = now() where tenant_id = $1 and account_id = $2 returning name),
-         gone as (delete from ${t('accounts')} where tenant_id = $1 and id = $2 returning id),
+         gone as (delete from ${t('accounts')} where tenant_id = $1 and id = $2 returning id, connected_by),
          logged as (
-           insert into ${t('account_events')} (tenant_id, account_id, owner, integration, kind)
-           select $1::uuid, id, $3::text, $4::text, 'deleted' from gone returning id),
+           insert into ${t('account_events')} (tenant_id, account_id, owner, integration, kind, connected_by)
+           select $1::uuid, id, $3::text, $4::text, 'deleted', connected_by from gone returning id),
          queued as (
            insert into ${t('webhook_deliveries')} (tenant_id, event, payload)
            select $1::uuid, $5::text, $6::jsonb from gone
@@ -562,11 +605,15 @@ export function serviceStore(c: Db, schema: string = DEFAULT_SCHEMA) {
     },
 
     // P8.5 D2, D6: an account's event, kept for the record (account_events, one row per change).
-    async addAccountEvent(tenant: string, v: { account_id: string; owner: string; integration: string; kind: 'connected' | 'reconnected' }): Promise<void> {
-      await c.query(`insert into ${t('account_events')} (tenant_id, account_id, owner, integration, kind) values ($1, $2, $3, $4, $5)`, [
+    async addAccountEvent(
+      tenant: string,
+      v: { account_id: string; owner: string; connected_by: string; integration: string; kind: 'connected' | 'reconnected' },
+    ): Promise<void> {
+      await c.query(`insert into ${t('account_events')} (tenant_id, account_id, owner, connected_by, integration, kind) values ($1, $2, $3, $4, $5, $6)`, [
         uuid.parse(tenant),
         v.account_id,
         v.owner,
+        v.connected_by,
         v.integration,
         v.kind,
       ]);

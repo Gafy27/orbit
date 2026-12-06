@@ -4,16 +4,17 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { z } from 'zod';
-import type { Env, Job } from '../config.ts';
-import { sourceCollection, type SourceCollection } from '../contract.ts';
-import { OrbitError, safeJson } from '../error.ts';
-import { accountCredential, reconnect } from '../grant.ts';
-import { httpClient, parseRetryAfter, type Reply, type Step } from '../http.ts';
-import { accountRef } from '../providers.ts';
-import type { Reject } from '../rejects.ts';
-import { storedCursor } from '../state.ts';
-import { openVault } from '../vault.ts';
-import type { Batch, FileChange, FileItem, Json, Source, SourceOpts } from '../source.ts';
+import type { Env, Job } from '../../config.ts';
+import { sourceCollection, type SourceCollection } from '../../contract.ts';
+import { OrbitError, safeJson } from '../../error.ts';
+import { accountCredential, reconnect } from '../../grant.ts';
+import { httpClient, parseRetryAfter, type Reply, type Step } from '../../http.ts';
+import { accountRef } from '../../oauth.ts';
+import { limits } from './limits.ts';
+import type { Reject } from '../../rejects.ts';
+import { storedCursor } from '../../state.ts';
+import { openVault } from '../../vault.ts';
+import type { Batch, FileChange, FileItem, Json, Source, SourceOpts } from '../../source.ts';
 
 // P6.2 / P6.3: a Google Drive folder tree (or one shared drive) as file batches (P6.1 D5). Read-only: a folder or a shared
 // drive needs `drive.readonly` (P6.2 D7); `picked` reads the files a person chose in Google's Picker, which `drive.file` allows
@@ -54,9 +55,7 @@ const EXPORTS: Record<string, { mime: string; ext: string }> = {
   'application/vnd.google-apps.presentation': { mime: PPTX, ext: '.pptx' },
 };
 // The most files one batch carries when the destination names no limit. A destination's own limit lowers it (P6.4 D5).
-const FILES_PER_BATCH = 100;
 // A download or export may take minutes; a reply that never finishes is still cut.
-const TRANSFER_TIMEOUT_MS = 10 * 60_000;
 const NODE_FIELDS = 'id,name,mimeType,md5Checksum,version,capabilities/canDownload';
 const FILE_FIELDS = `nextPageToken,files(${NODE_FIELDS})`;
 
@@ -171,7 +170,7 @@ export function gdriveSource(job: Job, cfg: GdriveConfig, env: Env, opts: Source
   async function download(url: string, file: string, headers: Record<string, string>): Promise<Reply> {
     let res: Response;
     try {
-      res = await fetchFn(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) });
+      res = await fetchFn(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(limits.drive_transfer_timeout_ms) });
     } catch (e) {
       return { ok: false, status: 0, text: '', error: e instanceof Error ? e.message : String(e) };
     }
@@ -348,7 +347,7 @@ export function gdriveSource(job: Job, cfg: GdriveConfig, env: Env, opts: Source
       const prior: Record<string, Entry> = after === null ? {} : storedCursor(cursorShape, job, after).files;
       const dry = run.dryRun === true;
       // A moved file is two changes that must share a batch, so a batch holds at least two.
-      const limit = Math.max(2, Math.min(run.batch_rows ?? FILES_PER_BATCH, FILES_PER_BATCH));
+      const limit = Math.max(2, Math.min(run.batch_rows ?? limits.drive_files_per_batch, limits.drive_files_per_batch));
       if (!dry) {
         await rm(work, { recursive: true, force: true });
         await mkdir(work, { recursive: true, mode: 0o700 });

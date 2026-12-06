@@ -3,10 +3,10 @@ import { z } from 'zod';
 import { cron, duration } from './config.ts';
 import { configuredCollection } from './contract.ts';
 import { DESTINATIONS } from './destination.ts';
-import { PROVIDER_KINDS } from './providers.ts';
+import { providerKind } from './providers.ts';
 import { SOURCES } from './source.ts';
 import { lowerSecrets } from './secrets.ts';
-import { identifier, INTEGRATION_MODES, ROLES } from './service_schema.ts';
+import { identifier, ROLES } from './service_schema.ts';
 
 // P8.3 D2–D4. A manifest is a list of documents: `kind`, `name`, `spec`, and a Connection's `role`. The CLI validates a file
 // with this module before it sends anything; the API validates again, because it never trusts a client. The rules live here once.
@@ -92,16 +92,14 @@ const connectionDoc = z
 const integrationDoc = z.strictObject({
   kind: z.literal('Integration'),
   name: identifier,
-  spec: z
-    .strictObject({
-      provider: z.enum(PROVIDER_KINDS),
-      mode: z.enum(INTEGRATION_MODES).default('native'),
-      client_id: z.string().min(1),
-      client_secret: secretRef,
-      scopes: z.array(z.string().min(1)).default([]),
-      redirect_uris: z.array(z.url()).default([]),
-    })
-    .refine((s) => s.mode === 'native', { message: 'brokered integrations are P8.7', path: ['mode'] }),
+  spec: z.strictObject({
+    provider: z.lazy(() => providerKind),
+    client_id: z.string().min(1),
+    client_secret: secretRef,
+    scopes: z.array(z.string().min(1)).default([]),
+    redirect_uris: z.array(z.url()).default([]),
+    allow_tenant_shared: z.boolean().default(false), // P8.7 D2: may an account of this integration be shared with the tenant
+  }),
 });
 
 export const documentSchema = z.discriminatedUnion('kind', [connectionDoc, integrationDoc, jobDoc]);

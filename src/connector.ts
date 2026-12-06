@@ -63,6 +63,8 @@ type KeyFor<S extends z.ZodType> = { keyFor(settings: z.output<S>): [string, ...
 // D2 is one object. `settings` is the connector's own zod schema for the job's keys; unknown keys are errors (D1).
 export interface Connector<S extends z.ZodType = z.ZodType> {
   settings: S;
+  // P9.1 D3: the OAuth provider kinds whose connected account this connector reads. Absent: it reads none.
+  accepts?: readonly string[];
   // D4: the cursor content, validated on every read. `version` is stored beside it; another version starts over.
   state: z.ZodType<Json>;
   version: number;

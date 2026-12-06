@@ -1,13 +1,8 @@
-import { z } from 'zod';
-import { selection } from './vault.ts';
-
 // P6.9 D5. The one page Orbit serves to a browser: Google's Picker, run with the user's short-lived access token so the token
 // never reaches the host. The page posts the picked ids back to its own address and follows the reply to the host's return URL.
+// The provider serves it (P9.1 D3); connect.ts mounts it and reads the body it posts back.
 
 const PICKER_SCRIPT = 'https://apis.google.com/js/api.js';
-
-export const pickBody = z.strictObject({ ids: selection });
-export const PICK_BODY_MAX = 64 * 1024;
 
 // The page's data travels as JSON in an inert script element, with "<" escaped so no value can end the element.
 const inert = (data: unknown) => JSON.stringify(data).replace(/</g, '\\u003c');

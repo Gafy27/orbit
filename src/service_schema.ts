@@ -13,7 +13,9 @@ export const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export const identifier = z.string().regex(IDENTIFIER, 'letters, digits, "." "_" and "-" only, starting with a letter or digit');
 
 export const ROLES = ['source', 'destination'] as const;
-export const INTEGRATION_MODES = ['native', 'brokered'] as const; // P8.4 D6, P8.7
+export const ACCOUNT_VISIBILITY = ['member', 'tenant'] as const; // P8.7 D2: private to its member, or shared with the tenant
+// P8.7 D2: the owner an account shared with the tenant holds. A member id can never be this, so the two never collide.
+export const TENANT_OWNER = 'tenant';
 export const API_KEY_SCOPES = ['admin', 'connect'] as const; // P8.2 D2
 export const RUN_STATUSES = ['queued', 'running', 'succeeded', 'failed', 'abandoned'] as const; // P8.6
 export const RUN_FINAL = ['succeeded', 'failed', 'abandoned'] as const;
@@ -92,7 +94,7 @@ export const SERVICE_STEPS: Step[] = [
         ${tenantRef(s)},
         name text not null ${nameCheck('name')},
         provider text not null,
-        mode text not null check (mode in (${oneOf(INTEGRATION_MODES)})),
+        mode text not null check (mode in ('native')), -- P8.7 withdrew the broker: step 6 drops this column
         client_id text not null,
         client_secret text not null,
         scopes text[] not null default '{}',
@@ -205,6 +207,22 @@ export const SERVICE_STEPS: Step[] = [
       alter table ${s}.jobs add column lease_holder text, add column lease_expires_at timestamptz;
       alter table ${s}.runs add column scheduled_for timestamptz, add column created_at timestamptz not null default now();
       create index runs_queued on ${s}.runs (tenant_id, job_name, created_at) where status = 'queued';
+    `,
+  },
+  {
+    // P8.7 D2, D4: an account is private to its member or shared with the tenant, and records the member who connected it.
+    // The shared owner is the only owner that is shared, and no other owner can be. An integration loses its broker mode
+    // (withdrawn) and says whether its accounts may be shared. A connect token carries the visibility the host chose.
+    version: 6,
+    sql: (s) => `
+      alter table ${s}.accounts
+        add column visibility text not null default 'member' check (visibility in (${oneOf(ACCOUNT_VISIBILITY)})),
+        add column connected_by text check (length(connected_by) between 1 and 512),
+        add constraint accounts_visibility_owner check ((visibility = 'tenant') = (owner = '${TENANT_OWNER}'));
+      update ${s}.accounts set connected_by = owner;
+      alter table ${s}.connect_tokens add column visibility text not null default 'member' check (visibility in (${oneOf(ACCOUNT_VISIBILITY)}));
+      alter table ${s}.account_events add column connected_by text;
+      alter table ${s}.integrations drop column mode, add column allow_tenant_shared boolean not null default false;
     `,
   },
 ];

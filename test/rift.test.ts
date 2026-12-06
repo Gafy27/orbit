@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { main } from '../src/cli.ts';
 import { destinationSyncMode, resolveCatalog, sourceCollection } from '../src/contract.ts';
 import { DESTINATIONS } from '../src/destination.ts';
-import { openRift, riftPath, riftSettings, safeSegment, riftDestination } from '../src/destinations/rift.ts';
+import { openRift, riftPath, riftSettings, safeSegment, riftDestination } from '../src/adapters/rift/index.ts';
 import { OrbitError } from '../src/error.ts';
 import type { FileItem, Source } from '../src/source.ts';
 

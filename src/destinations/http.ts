@@ -11,7 +11,7 @@ import type { Reject } from '../rejects.ts';
 import { fillPlaceholders, headerName, isAuthHeader, originOf, placeholders, urlTemplate } from '../schema.ts';
 import type { Item, Row } from '../source.ts';
 
-// The generic HTTP sink (P7.4). A sibling of Cosmos and Rift, not a preset of either (D1): it posts records to any REST
+// The generic HTTP sink (P7.4). Not a preset of any product (D1): it posts records to any REST
 // endpoint and names no product. Settings are one zod schema; the wire format is one table; the auth kinds live in
 // auth.ts. The shared client (http.ts) does the exchange and the retry loop.
 
@@ -37,7 +37,7 @@ type BodyMode = keyof typeof WIRE;
 // ---- defaults (P7.4 D1, D3; P7.6 D3, D4): each number and name is written once, here -----------
 
 const DEFAULTS = {
-  max_rows: 1000, // P7.6 D3: the Cosmos numbers (P1.2 D3)
+  max_rows: 1000, // P7.6 D3: the row limit of P1.2 D3
   max_bytes: 1024 * 1024, // one mebibyte
   success_status: [200, 201, 204], // P7.7 D1
   idempotency_header: 'Idempotency-Key', // P7.6 D4: draft-ietf-httpapi-idempotency-key-header-09

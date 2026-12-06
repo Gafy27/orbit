@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { z } from 'zod';
-import type { Env } from '../config.ts';
-import { destinationSyncMode, nature, type DestinationDeclaration } from '../contract.ts';
-import type { Destination, DestinationConnector, DestinationOpts, Sent, SendOpts, Table } from '../destination.ts';
-import { OrbitError, safeJson } from '../error.ts';
-import { DONE, httpClient, type Refusal, type Reply, type Step } from '../http.ts';
-import { envName, name, secureUrl } from '../schema.ts';
-import { fileItem, type FileItem, type Payload } from '../source.ts';
+import type { Env } from '../../config.ts';
+import { destinationSyncMode, nature, type DestinationDeclaration } from '../../contract.ts';
+import type { Destination, DestinationConnector, DestinationOpts, Sent, SendOpts, Table } from '../../destination.ts';
+import { OrbitError, safeJson } from '../../error.ts';
+import { DONE, httpClient, type Refusal, type Reply, type Step } from '../../http.ts';
+import { envName, name, secureUrl } from '../../schema.ts';
+import { fileItem, type FileItem } from '../../file_change.ts';
+import type { Payload } from '../../source.ts';
 
 // The Rift connector (P6.4, P7.3 D3). A sink for file batches: it writes each file to the configured branch and
 // acknowledges a batch by a commit that carries the cursor. The branch rules, the path rules, the key and the wire calls
@@ -19,9 +20,15 @@ import { fileItem, type FileItem, type Payload } from '../source.ts';
 
 // A put of up to 1 MiB goes in one call (Rift transfer limits, P6.4 D4). A larger file needs the three-step upload,
 // which this connector does not send yet: such a file is rejected and named, never sent.
-const INLINE_LIMIT = 1_048_576;
-// A commit message is 1 to 2,000 characters (Rift's commit route, P6.4 D5).
-const COMMIT_MESSAGE_MAX = 2_000;
+// P9.1 D4. Rift's product facts, read from this one schema; the defaults are the values Rift takes.
+const limits = z
+  .strictObject({
+    inline_limit: z.number().int().positive().default(1_048_576), // the most a file call carries inline
+    commit_message_max: z.number().int().positive().default(2_000), // a commit message is 1 to 2,000 characters (P6.4 D5)
+    session_renew_ms: z.number().int().positive().default(60_000), // the session token is renewed this long before it expires
+    session_attempts: z.number().int().positive().default(2), // a session is tried this many times; a refused one is renewed once
+  })
+  .parse({});
 // A branch segment: letters, digits and single hyphens. No dots, no "--", no leading or trailing hyphen (P6.4 D2).
 const SEGMENT = '[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*';
 // Statuses a refused call maps to a failure class (P6.4 D8): a refused key is `auth`, a key without the role is `forbidden`.
@@ -51,7 +58,7 @@ export const riftSettings = z
     key_env: envName.optional(), // the agent key, named by variable ...
     key_file: name.optional(), // ... or by a file that holds only the key. Never the key itself (P6.4 D8)
     // Limits are inside this connector (P7.3 D3). Defaults are design numbers until Rift states its own (P6.4 B-5).
-    max_file_bytes: z.number().int().positive().max(INLINE_LIMIT).default(INLINE_LIMIT),
+    max_file_bytes: z.number().int().positive().max(limits.inline_limit).default(limits.inline_limit),
     max_files_per_batch: z.number().int().positive().default(128),
     max_removes_per_batch: z.number().int().nonnegative().default(100),
     max_path_length: z.number().int().positive().default(512),
@@ -104,7 +111,6 @@ const statReply = z.looseObject({ checksum: z.string().min(1) });
 // Rift's file routes refuse the agent key (rk_). The key is exchanged at POST /v1/agent/session for a session token (rst_)
 // that lasts expires_in seconds (1800 in practice). The token is renewed a minute before it expires.
 const sessionReply = z.looseObject({ session_token: z.string().min(1), expires_in: z.number().positive() });
-const SESSION_RENEW_MS = 60_000;
 const md5 = (bytes: Buffer): string => createHash('md5').update(bytes).digest('hex');
 
 // The Rift key, read from its variable or its file (P6.4 D8). Read at open, so a missing reference fails Check (exit 2)
@@ -143,7 +149,7 @@ export function openRift(settings: RiftSettings, env: Env, opts: DestinationOpts
   // once, so a run that outlives a token still finishes; a second 401 is the caller's to classify.
   let session: { token: string; expiresAt: number } | undefined;
   async function sessionToken(renew: boolean): Promise<string> {
-    if (!renew && session !== undefined && Date.now() < session.expiresAt - SESSION_RENEW_MS) return session.token;
+    if (!renew && session !== undefined && Date.now() < session.expiresAt - limits.session_renew_ms) return session.token;
     const r = await http.exchange(new URL('/v1/agent/session', settings.base_url).href, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}` },
@@ -217,7 +223,7 @@ export function openRift(settings: RiftSettings, env: Env, opts: DestinationOpts
     body?: Buffer,
   ): Promise<{ state: 'done' | 'conflict' | 'same' | 'gone' }> {
     let checksum = read;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= limits.session_attempts; attempt++) {
       const outcome = await change(what, path, checksum, body);
       if (outcome === 'done') return { state: 'done' };
       checksum = await statOf(path);
@@ -340,8 +346,8 @@ export function openRift(settings: RiftSettings, env: Env, opts: DestinationOpts
       if (out.sent + removed === 0) return out;
       const cursor = Buffer.from(JSON.stringify(opts.cursor_after)).toString('base64url');
       const message = `orbit: ${out.sent} written, ${removed} removed, ${out.key_exists} unchanged\norbit-cursor: ${cursor}`;
-      if (message.length > COMMIT_MESSAGE_MAX) {
-        throw new OrbitError('destination', `the cursor does not fit in a commit message (${message.length} > ${COMMIT_MESSAGE_MAX} characters)`);
+      if (message.length > limits.commit_message_max) {
+        throw new OrbitError('destination', `the cursor does not fit in a commit message (${message.length} > ${limits.commit_message_max} characters)`);
       }
       await commit(message);
       return out;
@@ -353,3 +359,5 @@ export const riftDestination: DestinationConnector<typeof riftSettings> = {
   settings: riftSettings,
   open: openRift,
 };
+
+export const adapter = { name: 'rift', destinations: { rift: riftDestination } };

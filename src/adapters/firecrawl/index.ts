@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { apiError, type Answer, type Connector, type Request, type Step } from '../connector.ts';
-import { OrbitError } from '../error.ts';
-import type { Row } from '../source.ts';
+import { apiError, type Answer, type Connector, type Request, type Step } from '../../connector.ts';
+import { OrbitError } from '../../error.ts';
+import type { Row } from '../../source.ts';
 
 // P4.3. Firecrawl v2 in four modes: scrape (a fixed list of URLs), extract (the same URLs, each answered as a list of
 // companies by Firecrawl's JSON extraction), crawl (a remote job, polled, then paged) and map (a site's links). Each mode
@@ -10,8 +10,15 @@ import type { Row } from '../source.ts';
 // answer. The constants below are the ones the design fixes.
 
 const DEFAULT_BASE = 'https://api.firecrawl.dev/v2'; // D2: the hosted address; a job may name another (self-hosted)
-const POLL_START_MS = 5_000; // D3: the first pause between two polls of a crawl job
-const POLL_CAP_MS = 30_000; // D3: the pause stops doubling here
+// P9.1 D4. Firecrawl's product facts, read from this one schema; the defaults are the values the design fixes.
+const limits = z
+  .strictObject({
+    poll_start_ms: z.number().int().positive().default(5_000), // D3: the first pause between two polls of a crawl job
+    poll_cap_ms: z.number().int().positive().default(30_000), // D3: the pause stops doubling here
+    json_credits: z.number().int().nonnegative().default(4), // D4: the extra credits a page costs in the json format
+    pace_ms: z.number().int().nonnegative().default(0), // D9: no minimum gap. Firecrawl's 429 answers and Retry-After pace the run
+  })
+  .parse({});
 
 // ---- settings (D1, D2, D4, D7) -----------------------------------------------
 
@@ -19,7 +26,7 @@ const POLL_CAP_MS = 30_000; // D3: the pause stops doubling here
 const format = z.enum(['markdown', 'html', 'rawHtml', 'links', 'summary', 'json']);
 type Format = z.infer<typeof format>;
 // D4: the extra credits per page a format adds on top of the one credit a page costs. Used by `orbit check`.
-const EXTRA_CREDITS: Partial<Record<Format, number>> = { json: 4 };
+const EXTRA_CREDITS: Partial<Record<Format, number>> = { json: limits.json_credits };
 
 const httpUrl = z.url({ protocol: /^https?$/ });
 const baseUrl = httpUrl.default(DEFAULT_BASE).transform((u) => u.replace(/\/+$/, ''));
@@ -244,7 +251,7 @@ const crawlRead = (s: Crawl, c: CrawlCursor, answer: Answer): Step => {
     // at the cap writes nothing to the state file.
     return {
       records: [],
-      state: { ...c, wait_ms: Math.min(POLL_CAP_MS, c.wait_ms * 2) },
+      state: { ...c, wait_ms: Math.min(limits.poll_cap_ms, c.wait_ms * 2) },
       wait_ms: c.wait_ms,
       more: true,
     };
@@ -272,7 +279,7 @@ export const firecrawl: Connector<typeof settings> = {
   // P4.2 D2: a page keys on the source's own URL; a map row keys on the link it returned; an extracted company keys on
   // its name, which is the key of the `targets` table (P4.3 D6).
   key: (s) => (s.mode === 'map' ? ['url'] : s.mode === 'extract' ? ['company'] : ['source_url']),
-  pace_ms: 0, // D9: no minimum gap. Firecrawl's 429 answers and Retry-After pace the run.
+  pace_ms: limits.pace_ms,
 
   // D5: `check` proves the key and the base address with the account's credit usage. B-4: not verified as free.
   probe: (s) => get(`${s.base_url}/team/credit-usage`),
@@ -341,7 +348,7 @@ export const firecrawl: Connector<typeof settings> = {
       case 'crawl': {
         if (c === null) {
           const { id } = started.parse(answer.body);
-          return { records: [], state: { phase: 'poll', job: id, wait_ms: POLL_START_MS }, more: true }; // checkpoint (D7)
+          return { records: [], state: { phase: 'poll', job: id, wait_ms: limits.poll_start_ms }, more: true }; // checkpoint (D7)
         }
         if (c.phase === 'scrape') throw mismatch();
         return crawlRead(s, c, answer);
@@ -357,3 +364,5 @@ export const firecrawl: Connector<typeof settings> = {
     return { worst_case_credits: pages * (1 + extra) };
   },
 };
+
+export const adapter = { name: 'firecrawl', connectors: { firecrawl } };

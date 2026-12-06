@@ -5,11 +5,10 @@ import type { Log } from './grant.ts';
 import type { Table } from './destination.ts';
 import type { Reject } from './rejects.ts';
 import type { Integration } from './providers.ts';
-import { apiOpen, apiSettings } from './sources/api.ts';
+import { apiAccepts, apiLabel, apiOpen, apiSettings } from './sources/api.ts';
 import { postgresSettings, postgresSource } from './sources/pg.ts';
 import { s3Settings, s3Source } from './sources/s3.ts';
-import { gdriveSettings, gdriveSource } from './sources/gdrive.ts';
-import { gmailSettings, gmailSource } from './sources/gmail.ts';
+import { merged } from './adapters/index.ts';
 import { byType, type Registered } from './schema.ts';
 
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -34,18 +33,8 @@ export interface Item {
   source_ref: string;
 }
 
-// P6.1 D3, P7.1 D1: a file batch carries changes to files, never rows. Bytes stay on disk (`local_path`). `path` is the
-// file's path under the source's root, folders joined by "/", with any "/" inside a name already escaped by the source.
-// `moved` marks a removal that is only the old half of a rename or move: the file still exists, so a sink always drops it.
-export const fileChange = z.discriminatedUnion('op', [
-  z.strictObject({ op: z.literal('put'), path: z.string().min(1), local_path: z.string().min(1) }),
-  z.strictObject({ op: z.literal('remove'), path: z.string().min(1), moved: z.boolean().default(false) }),
-]);
-export type FileChange = z.output<typeof fileChange>;
-
-// A file change the sink is about to apply, with where it came from (`source_ref`, as for Item).
-export const fileItem = z.strictObject({ change: fileChange, source_ref: z.string().min(1) });
-export type FileItem = z.output<typeof fileItem>;
+import type { FileItem } from './file_change.ts';
+export { fileChange, fileItem, type FileChange, type FileItem } from './file_change.ts';
 
 // What a destination is handed: a row (Item) or a file change (FileItem). A destination accepts only the kind it declares.
 export type Payload = Item | FileItem;
@@ -72,9 +61,15 @@ export interface Source {
 
 // A source connector: its settings schema (the `source:` block, `type` included), the shortest gap it allows between
 // scheduled runs (P5.1 D7; the connector's own floor, not a table here), and how to open it.
+// `accepts` (P9.1 D3): the OAuth provider kinds a job's account may be; none when the source reads no account. `label` names the
+// source in the config's message. `localRefusal` says why a `local:` account cannot serve these settings, or undefined. All three
+// read the job's own settings, since an API source takes its account kinds from its connector.
 export interface SourceConnector<S extends z.ZodObject = z.ZodObject> extends Registered {
   settings: S;
   floorSeconds: number;
+  accepts?(cfg: z.output<S>): readonly string[];
+  label?(cfg: z.output<S>): string;
+  localRefusal?(cfg: z.output<S>): string | undefined;
   open(job: Job, cfg: z.output<S>, env: Env, opts: SourceOpts): Source;
 }
 
@@ -89,14 +84,12 @@ export interface SourceOpts {
   retry?: unknown;
 }
 
-// One entry per source type. Adding a source is one entry here and one module; the config and the loop follow.
+// One entry per source type. The protocol built-ins are named here; each product's sources come from its adapter (P9.1 D1, D2).
 export const SOURCES = {
   postgres: { settings: postgresSettings, floorSeconds: 1, open: postgresSource },
   s3: { settings: s3Settings, floorSeconds: 1, open: s3Source },
-  api: { settings: apiSettings, floorSeconds: 1, open: apiOpen },
-  gdrive: { settings: gdriveSettings, floorSeconds: 1, open: gdriveSource },
-  // One request per message, every run (full refresh): a faster schedule would spend the mailbox's quota on re-reads.
-  gmail: { settings: gmailSettings, floorSeconds: 60, open: gmailSource },
+  api: { settings: apiSettings, floorSeconds: 1, accepts: apiAccepts, label: apiLabel, open: apiOpen },
+  ...merged('sources'),
 };
 
 export const sourceSchema = byType('source', SOURCES);

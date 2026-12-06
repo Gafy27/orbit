@@ -1,7 +1,8 @@
 import { z } from 'zod';
-import { type Connector, type Request, type Step } from '../connector.ts';
-import type { Reject } from '../rejects.ts';
-import type { Row } from '../source.ts';
+import { type Connector, type Request, type Step } from '../../connector.ts';
+import type { Reject } from '../../rejects.ts';
+import { limits } from './limits.ts';
+import type { Row } from '../../source.ts';
 
 // One Google Sheets tab (or A1 range), copied into one table. Each data row is a row keyed by the columns the job names
 // as its key (`key`). Sheets has no change time, so every run reads the whole range and the table is upserted from it:
@@ -9,7 +10,6 @@ import type { Row } from '../source.ts';
 // The first row of the range is the header row. Only the headers named in `properties` are copied.
 
 const API = 'https://sheets.googleapis.com/v4/spreadsheets';
-const PACE_MS = 1_000; // the Sheets read quota is per minute; one request a second stays well inside it
 const VERSION = 1;
 
 // Refused answers (P4.1 D6). Both are `forbidden` or a config fault, and the message says what to change.
@@ -79,11 +79,12 @@ function resolve(s: Settings, header: unknown[]): { index: Map<string, number> }
 
 export const sheets: Connector<typeof settings> = {
   settings,
+  accepts: ['google'], // reads with a Google account (P6.6 D10)
   // Full read every run: there is no watermark, so the state is empty.
   state: z.null(),
   version: VERSION,
   key: (s) => s.key as [string, ...string[]],
-  pace_ms: PACE_MS,
+  pace_ms: limits.sheets_pace_ms,
 
   columns: (s) => Object.values(s.properties),
 

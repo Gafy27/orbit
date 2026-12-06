@@ -6,37 +6,52 @@ import { OrbitError } from './error.ts';
 import { exchangeCode } from './grant.ts';
 import { httpClient } from './http.ts';
 import { bodyOf, type Document, readDocuments, specHash } from './manifest.ts';
-import { adapters, type Client } from './providers.ts';
+import { providerOf, type Client } from './providers.ts';
 import { openSecret, sealSecret } from './secrets.ts';
-import { identifier, WEBHOOK_EVENTS } from './service_schema.ts';
+import { ACCOUNT_VISIBILITY, identifier, TENANT_OWNER, WEBHOOK_EVENTS } from './service_schema.ts';
 import type { AccountView, ServiceStore, SyncRow } from './service_pg.ts';
 import { secureUrl } from './schema.ts';
 import type { Key } from './vault.ts';
 
-// P8.5. Connect for host applications. A host's backend mints a connect token for one of its users (D1). The browser visits
-// Orbit's hosted pages (D2), and the account is stored under the tenant and the owner the backend named. A sync is a job with
-// that owner (D3). Removing an account stops its syncs (D6). Events reach the host as signed webhooks (D5).
+// P8.5, P8.7. Connect for host applications. A host's backend mints a connect token for one of its members (P8.5 D1). The
+// member's browser visits Orbit's hosted pages (D2). The account is stored under the owner the host named, or shared with the
+// tenant (P8.7 D2). A sync is a job with that owner (P8.5 D3). Removing an account stops its syncs (D6). Events reach the host
+// as signed webhooks (D5).
 
-// ---- fixed by this design, not knobs (P8.5 D1, D5) ------------------------------------------------------------------------
+// The timings, each with its default in this one schema. The code reads the parsed values and names no number.
+const hostPolicy = z.object({
+  tokenTtlMs: z.number().int().positive().default(15 * 60_000), // P8.5 D1: a connect token lives 15 minutes and is used once
+  consentTtlMs: z.number().int().positive().default(15 * 60_000), // the time between the start page and the callback
+  webhookWindowMs: z.number().int().positive().default(24 * 3600_000), // P8.5 D5: a delivery is retried for 24 hours, then abandoned
+  backoffBaseMs: z.number().int().positive().default(30_000),
+  backoffCapMs: z.number().int().positive().default(3600_000),
+  webhookTickMs: z.number().int().positive().default(5_000),
+  webhookBatch: z.number().int().positive().default(20),
+  httpTimeoutMs: z.number().int().positive().default(10_000),
+});
+const POLICY = hostPolicy.parse({});
 
-const TOKEN_TTL_MS = 15 * 60_000; // a connect token lives 15 minutes and is used once
-const CONSENT_TTL_MS = 15 * 60_000; // the time a person has between the start page and the callback
-const WEBHOOK_WINDOW_MS = 24 * 3600_000; // a delivery is retried for 24 hours, then kept and marked abandoned
-const BACKOFF_BASE_MS = 30_000;
-const BACKOFF_CAP_MS = 3600_000;
-const WEBHOOK_TICK_MS = 5_000;
-const WEBHOOK_BATCH = 20;
-const HTTP_TIMEOUT_MS = 10_000;
 const COOKIE = 'orbit_connect';
 const GENERIC = 'This link cannot be used. Start the connection again from the application.';
 
 // ---- the wire: every request body and query is a zod schema, and the schemas are the only place their rules live ------------
 
 export const accountId = z.string().regex(/^acct_[A-Za-z0-9_-]+$/, 'an acct_ id');
-const owner = z.string().min(1).max(512);
+// P8.7 D1: the member id the host chooses. The tenant's shared owner is reserved, so no member can take it.
+const owner = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((o) => o !== TENANT_OWNER, `"${TENANT_OWNER}" is reserved for accounts shared with the tenant`);
 const origin = secureUrl.transform((u) => new URL(u).origin);
 
-export const connectTokenBody = z.strictObject({ owner, integration: identifier, redirect_to: secureUrl });
+// P8.5 D1, P8.7 D4: the host names the owner and the visibility. The browser carries only the token, which holds both.
+export const connectTokenBody = z.strictObject({
+  owner,
+  integration: identifier,
+  redirect_to: secureUrl,
+  visibility: z.enum(ACCOUNT_VISIBILITY).default('member'),
+});
 
 const schedule = z.union([z.strictObject({ interval: z.string().min(1) }), z.strictObject({ cron: z.string().min(1) })]);
 export const syncBody = z.strictObject({
@@ -50,14 +65,17 @@ export const syncBody = z.strictObject({
 
 export const tenantBody = z
   .strictObject({
-    allowed_redirects: z.array(origin).max(50).default([]), // the return origins a host may name (D1)
-    webhook_url: secureUrl.nullable().default(null), // D5
+    allowed_redirects: z.array(origin).max(50).default([]), // the return origins a host may name (P8.5 D1)
+    webhook_url: secureUrl.nullable().default(null), // P8.5 D5
     webhook_secret: identifier.nullable().default(null), // the name of a stored secret, never its value
   })
   .refine((t) => (t.webhook_url === null) === (t.webhook_secret === null), { message: 'set webhook_url and webhook_secret together', path: ['webhook_secret'] });
 
-export const ownerOnly = z.object({ owner });
 export const ownerPage = z.object({ owner, limit: z.coerce.number().int().min(1).max(200).default(50) });
+// P8.7 D3: the owner an account call acts for. Absent means the whole tenant, which only an admin key may do (control_api.ts).
+export const actingQuery = z.object({ owner: owner.optional() });
+// P8.7 D5: removing a member names the member. `dry_run` returns the same list and writes nothing.
+export const removeOwnerQuery = z.object({ owner, dry_run: z.stringbool().default(false) });
 export const callbackQuery = z.looseObject({ state: z.string().optional(), code: z.string().optional(), error: z.string().optional() });
 
 // D5: a payload carries ids and statuses only. The map is typed by WEBHOOK_EVENTS, so an event cannot be added without a shape.
@@ -93,6 +111,8 @@ export type HostStore = Pick<
   | 'listAccounts'
   | 'accountBlob'
   | 'deleteAccount'
+  | 'unlinkConnector'
+  | 'pauseOwnerSyncs'
   | 'createSync'
   | 'listSyncs'
   | 'getSync'
@@ -128,7 +148,7 @@ const random = (n = 32): string => randomBytes(n).toString('base64url');
 const hex = (n: number): string => randomBytes(n).toString('hex');
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const challengeOf = (verifier: string): string => createHash('sha256').update(verifier).digest('base64url');
-const cookieFor = (value: string) => `${COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/connect; Max-Age=${CONSENT_TTL_MS / 1000}`;
+const cookieFor = (value: string) => `${COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/connect; Max-Age=${POLICY.consentTtlMs / 1000}`;
 const endCookie = `${COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/connect; Max-Age=0`;
 export const browserCookie = (header: string | undefined): string | undefined =>
   (header ?? '')
@@ -167,35 +187,38 @@ async function integrationOf(d: HostDeps, tenant: string, name: string): Promise
   if (doc?.kind !== 'Integration') throw invalid(`integration ${name} is not stored`);
   return doc;
 }
-// The hosted consent runs only for a native integration. A brokered one has its consent at the broker (P8.7).
-async function consentIntegration(d: HostDeps, tenant: string, name: string): Promise<Integration> {
-  const doc = await integrationOf(d, tenant, name);
-  if (doc.spec.mode !== 'native') throw invalid(`integration ${name} is brokered: its consent runs at the broker (P8.7)`);
-  return doc;
-}
 async function clientOf(d: HostDeps, tenant: string, doc: Integration): Promise<Client> {
   return { id: doc.spec.client_id, secret: await secretValue(d, tenant, doc.spec.client_secret.secret) };
 }
-const httpFor = (d: HostDeps, provider: string) => httpClient({ label: `${provider} consent`, fetch: d.fetch });
 
-// ---- D1: a connect token, minted by the host's backend for one owner (POST /v1/connect/tokens) -------------------------------
+// ---- P8.5 D1, P8.7 D4: a connect token, minted by the host's backend for one owner (POST /v1/connect/tokens) ------------------
 
 export async function mintConnectToken(d: HostDeps, tenant: string, b: z.output<typeof connectTokenBody>): Promise<Out> {
   const base = publicBase(d);
-  await consentIntegration(d, tenant, b.integration);
+  const doc = await integrationOf(d, tenant, b.integration);
+  if (b.visibility === 'tenant' && !doc.spec.allow_tenant_shared) {
+    throw invalid(`integration ${b.integration} does not allow tenant-shared accounts (allow_tenant_shared is false)`);
+  }
   const settings = await d.store.tenant(tenant);
   const from = new URL(b.redirect_to).origin;
   if (settings === null || !settings.allowed_redirects.includes(from)) {
     throw invalid(`redirect_to ${from} is not an allowed origin for this tenant (PUT /v1/tenant)`);
   }
   const token = `orct_${random()}`;
-  const expires = new Date(Date.now() + TOKEN_TTL_MS);
-  // Only the hash is kept. The owner is fixed here; the browser later carries the token and nothing it could change.
-  await d.store.insertConnectToken(tenant, { token_hash: sha(token), owner: b.owner, integration: b.integration, redirect_to: b.redirect_to, expires_at: expires });
+  const expires = new Date(Date.now() + POLICY.tokenTtlMs);
+  // Only the hash is kept. The owner and visibility are fixed here; the browser later carries the token and nothing it could change.
+  await d.store.insertConnectToken(tenant, {
+    token_hash: sha(token),
+    owner: b.owner,
+    integration: b.integration,
+    visibility: b.visibility,
+    redirect_to: b.redirect_to,
+    expires_at: expires,
+  });
   return ok({ token, connect_url: `${base}/connect/${token}`, expires_at: expires.toISOString() }, 201);
 }
 
-// ---- D2: the hosted pages. GET /connect/{token} starts a consent; GET /connect/callback finishes it. ----------------------------
+// ---- P8.5 D2: the hosted pages. GET /connect/{token} starts a consent; GET /connect/callback finishes it. -----------------------
 
 // The token is consumed by this request. It leads to the provider, with a browser cookie that the callback must also carry.
 export async function startConsent(d: HostDeps, token: string): Promise<Out> {
@@ -203,8 +226,8 @@ export async function startConsent(d: HostDeps, token: string): Promise<Out> {
   if (claim === null) return page(400, GENERIC);
   const tenant = claim.tenant_id;
   try {
-    const doc = await consentIntegration(d, tenant, claim.integration);
-    const adapter = adapters[doc.spec.provider];
+    const doc = await integrationOf(d, tenant, claim.integration);
+    const adapter = providerOf(doc.spec.provider);
     const client = await clientOf(d, tenant, doc);
     const state = random();
     const browser = random();
@@ -216,7 +239,7 @@ export async function startConsent(d: HostDeps, token: string): Promise<Out> {
       state_hash: stateHash,
       browser_hash: sha(browser),
       verifier_blob: verifier === undefined ? null : sealSecret(keysOf(d).active, tenant, `attempt:${stateHash}`, verifier),
-      expires_at: new Date(Date.now() + CONSENT_TTL_MS),
+      expires_at: new Date(Date.now() + POLICY.consentTtlMs),
     });
     const url = adapter.authorize({
       client,
@@ -253,7 +276,7 @@ export async function finishConsent(d: HostDeps, q: z.output<typeof callbackQuer
   if (q.code === undefined) return fail('error');
 
   try {
-    const doc = await consentIntegration(d, tenant, a.integration);
+    const doc = await integrationOf(d, tenant, a.integration);
     const client = await clientOf(d, tenant, doc);
     const keys = keysOf(d);
     const verifier = a.verifier_blob === null ? undefined : openSecret(keys.all, tenant, `attempt:${stateHash}`, a.verifier_blob);
@@ -261,16 +284,20 @@ export async function finishConsent(d: HostDeps, q: z.output<typeof callbackQuer
       doc.spec.provider,
       client,
       doc.spec.scopes,
-      httpFor(d, doc.spec.provider),
+      httpClient({ label: `${doc.spec.provider} consent`, fetch: d.fetch }),
       { code: q.code, verifier, redirect: callbackOf(d) },
       'start the connection again',
     );
+    // P8.7 D2: a tenant-shared account has the tenant's owner, and the member who connected it is kept as its connector (audit).
     // D1, P6.8 D3: the same person for the same owner joins the account they already have; a new one gets a new id.
-    const id = (await d.store.findAccount(tenant, a.integration, a.owner, subject.id)) ?? `acct_${random(16)}`;
+    const owner = a.visibility === 'tenant' ? TENANT_OWNER : a.owner;
+    const id = (await d.store.findAccount(tenant, a.integration, owner, subject.id)) ?? `acct_${random(16)}`;
     const saved = await d.store.upsertAccount(tenant, {
       id,
       integration: a.integration,
-      owner: a.owner,
+      owner,
+      visibility: a.visibility,
+      connected_by: a.owner,
       subject_id: subject.id,
       subject_label: subject.label,
       scopes: doc.spec.scopes,
@@ -278,7 +305,13 @@ export async function finishConsent(d: HostDeps, q: z.output<typeof callbackQuer
       token_blob: sealSecret(keys.active, tenant, id, tokens.refresh_token),
     });
     if (saved === null) throw new OrbitError('state', 'the account changed while it was connecting; start the connection again');
-    await d.store.addAccountEvent(tenant, { account_id: saved.id, owner: a.owner, integration: a.integration, kind: saved.created ? 'connected' : 'reconnected' });
+    await d.store.addAccountEvent(tenant, {
+      account_id: saved.id,
+      owner,
+      connected_by: a.owner,
+      integration: a.integration,
+      kind: saved.created ? 'connected' : 'reconnected',
+    });
     await d.store.finishAttempt(a.id, 'completed', saved.id);
     return back({ account: saved.id });
   } catch (e) {
@@ -287,13 +320,15 @@ export async function finishConsent(d: HostDeps, q: z.output<typeof callbackQuer
   }
 }
 
-// ---- accounts (P8.5 D2, D6) -------------------------------------------------------------------------------------------------
+// ---- P8.5 D2, D6, P8.7 D2, D3, D5: accounts ----------------------------------------------------------------------------------
 
 const accountOut = (a: AccountView) => ({
   id: a.id,
   integration: a.integration,
   owner: a.owner,
-  subject: { label: a.subject_label }, // the label is personal data: it is returned to the host and never logged
+  visibility: a.visibility,
+  connected_by: a.connected_by, // audit only; never used for access (P8.7 D2)
+  subject: { label: a.subject_label }, // the label is personal data: it goes to the host and is never logged
   scopes: a.scopes,
   status: a.status,
   reason: a.reason,
@@ -301,19 +336,20 @@ const accountOut = (a: AccountView) => ({
   refreshed_at: a.refreshed_at.toISOString(),
 });
 
-export async function listAccounts(d: HostDeps, tenant: string, q: z.output<typeof ownerOnly>): Promise<Out> {
-  return ok({ items: (await d.store.listAccounts(tenant, q.owner)).map(accountOut) });
+// `owner` null is the whole tenant. Only an admin key gets that (control_api.ts), and the store filters by the owner otherwise.
+export async function listAccounts(d: HostDeps, tenant: string, owner: string | null): Promise<Out> {
+  return ok({ items: (await d.store.listAccounts(tenant, owner)).map(accountOut) });
 }
 
-export async function getAccount(d: HostDeps, tenant: string, id: string): Promise<Out> {
-  return ok(accountOut(found(await d.store.getAccount(tenant, id))));
+export async function getAccount(d: HostDeps, tenant: string, id: string, owner: string | null): Promise<Out> {
+  return ok(accountOut(found(await d.store.getAccount(tenant, id, owner))));
 }
 
 // Revokes the refresh token at the provider, where the provider documents a revoke. A provider that cannot confirm the revoke
 // stops the delete, so nothing is forgotten while the grant still lives.
 async function revokeAtProvider(d: HostDeps, tenant: string, a: AccountView): Promise<'revoked' | 'already_revoked' | 'not_supported'> {
   const doc = await integrationOf(d, tenant, a.integration);
-  const adapter = adapters[doc.spec.provider];
+  const adapter = providerOf(doc.spec.provider);
   if (adapter.revoke === undefined) return 'not_supported';
   const blob = found(await d.store.accountBlob(tenant, a.id));
   let refresh: string;
@@ -323,40 +359,62 @@ async function revokeAtProvider(d: HostDeps, tenant: string, a: AccountView): Pr
     throw new ApiError('unavailable', errorText(e));
   }
   const req = adapter.revoke(refresh);
-  const reply = await (d.fetch ?? fetch)(req.url, { ...req.init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) }).catch(() => undefined);
+  const reply = await (d.fetch ?? fetch)(req.url, { ...req.init, signal: AbortSignal.timeout(POLICY.httpTimeoutMs) }).catch(() => undefined);
   if (reply === undefined) throw new ApiError('unavailable', 'the provider did not answer the revoke; nothing was deleted, so try again');
   if (reply.ok) return 'revoked';
   if (reply.status === 400) return 'already_revoked'; // the provider says the token is already invalid
   throw new ApiError('unavailable', `the provider refused the revoke (HTTP ${reply.status}); nothing was deleted`);
 }
 
-export async function removeAccount(d: HostDeps, tenant: string, id: string): Promise<Out> {
-  const a = found(await d.store.getAccount(tenant, id));
+// Revoke, then delete. The delete also stops the syncs that used the account, and queues the event.
+async function removeOne(d: HostDeps, tenant: string, a: AccountView): Promise<{ provider: string; paused_syncs: number }> {
   const provider = await revokeAtProvider(d, tenant, a);
-  const out = await d.store.deleteAccount(tenant, id, {
+  const out = await d.store.deleteAccount(tenant, a.id, {
     owner: a.owner,
     integration: a.integration,
-    hook: hookFor('account.deleted', { account: id, owner: a.owner, integration: a.integration }),
+    hook: hookFor('account.deleted', { account: a.id, owner: a.owner, integration: a.integration }),
   });
   if (out.deleted === 0) throw notFound();
-  return ok({ deleted: id, provider, paused_syncs: out.paused });
+  return { provider, paused_syncs: out.paused };
 }
 
-export async function removeOwnerAccounts(d: HostDeps, tenant: string, q: z.output<typeof ownerOnly>): Promise<Out> {
-  const removed: unknown[] = [];
-  for (const a of await d.store.listAccounts(tenant, q.owner)) removed.push((await removeAccount(d, tenant, a.id)).body);
-  return ok({ owner: q.owner, items: removed });
+export async function removeAccount(d: HostDeps, tenant: string, id: string, owner: string | null): Promise<Out> {
+  const a = found(await d.store.getAccount(tenant, id, owner));
+  return ok({ deleted: id, ...(await removeOne(d, tenant, a)) });
 }
 
-// ---- D3: a sync is a job with an owner (POST /v1/syncs) ---------------------------------------------------------------------
+// P8.7 D5: a member's removal. Their own accounts are revoked and deleted, and all their syncs stop. A tenant-shared account they
+// connected stays, and loses them as its connector. `dry_run` returns the same list and changes nothing.
+export async function removeOwnerAccounts(d: HostDeps, tenant: string, q: z.output<typeof removeOwnerQuery>): Promise<Out> {
+  const visible = await d.store.listAccounts(tenant, q.owner);
+  const own = visible.filter((a) => a.owner === q.owner);
+  const shared = visible.filter((a) => a.visibility === 'tenant' && a.connected_by === q.owner);
+  const item = (a: AccountView, action: string) => ({ account: a.id, integration: a.integration, action });
+  if (q.dry_run) {
+    return ok({ owner: q.owner, dry_run: true, items: [...own.map((a) => item(a, 'delete')), ...shared.map((a) => item(a, 'unlink'))] });
+  }
+  const items: unknown[] = [];
+  let paused = 0;
+  for (const a of own) {
+    const removed = await removeOne(d, tenant, a); // stops the syncs that used this account
+    items.push({ ...item(a, 'deleted'), provider: removed.provider });
+    paused += removed.paused_syncs;
+  }
+  for (const a of shared) items.push(item(a, 'unlinked'));
+  await d.store.unlinkConnector(tenant, q.owner);
+  paused += await d.store.pauseOwnerSyncs(tenant, q.owner); // every other sync this member owns
+  return ok({ owner: q.owner, dry_run: false, items, paused_syncs: paused });
+}
+
+// ---- P8.5 D3, P8.7 D2: a sync is a job with an owner (POST /v1/syncs) -------------------------------------------------------
 
 const scheduleSpec = (s: z.output<typeof schedule>) => ('interval' in s ? { interval: s.interval } : { schedule: s.cron });
 
 // The sync's source is a connection that names the account, and its job is an ordinary job with the owner set. Both documents
 // go through the manifest's own checks, so a sync accepts exactly what `orbit apply` would accept.
 export async function createSync(d: HostDeps, tenant: string, b: z.output<typeof syncBody>): Promise<Out> {
-  const a = await d.store.getAccount(tenant, b.account);
-  if (a === null || a.owner !== b.owner) throw notFound(); // another owner's account is not visible at all
+  // P8.7 D2: the account must be this owner's, or shared with the tenant. Otherwise it is not found at all.
+  const a = found(await d.store.getAccount(tenant, b.account, b.owner));
   if (a.status !== 'active') throw invalid(`account ${a.id} is ${a.status}; connect it again before syncing`);
   const dest = await d.store.get('connections', tenant, b.destination);
   if (dest?.kind !== 'Connection' || dest.role !== 'destination') throw invalid(`${b.destination} is not a destination connection`);
@@ -408,7 +466,7 @@ export async function deleteSync(d: HostDeps, tenant: string, name: string): Pro
   return ok({ deleted: name });
 }
 
-// ---- the tenant's settings (D1 return origins, D5 webhook) ---------------------------------------------------------------------
+// ---- the tenant's settings (P8.5 D1 return origins, D5 webhook) ------------------------------------------------------------
 
 export async function setTenant(d: HostDeps, tenant: string, b: z.output<typeof tenantBody>): Promise<Out> {
   if (b.webhook_secret !== null && (await d.store.getSecret(tenant, b.webhook_secret)) === null) {
@@ -418,19 +476,19 @@ export async function setTenant(d: HostDeps, tenant: string, b: z.output<typeof 
   return ok(b);
 }
 
-// ---- D5: signed webhooks -----------------------------------------------------------------------------------------------------
+// ---- P8.5 D5: signed webhooks -----------------------------------------------------------------------------------------------
 
 // `Orbit-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "t.body">`, the same shape the host verifies with its secret.
 export const signature = (secret: string, t: number, body: string): string =>
   `t=${t},v1=${createHmac('sha256', secret).update(`${t}.${body}`).digest('hex')}`;
 
-const backoffMs = (attempts: number): number => Math.min(BACKOFF_BASE_MS * 2 ** attempts, BACKOFF_CAP_MS);
+const backoffMs = (attempts: number): number => Math.min(POLICY.backoffBaseMs * 2 ** attempts, POLICY.backoffCapMs);
 
 // Sends the due deliveries once. Returns how many it looked at. A failure is retried with backoff until the window closes.
 export async function deliverWebhooks(d: HostDeps): Promise<number> {
-  const due = await d.store.claimDeliveries(WEBHOOK_BATCH);
+  const due = await d.store.claimDeliveries(POLICY.webhookBatch);
   for (const row of due) {
-    if (row.webhook_url === null || row.webhook_secret === null || Date.now() - row.created_at.getTime() > WEBHOOK_WINDOW_MS) {
+    if (row.webhook_url === null || row.webhook_secret === null || Date.now() - row.created_at.getTime() > POLICY.webhookWindowMs) {
       await d.store.abandonDelivery(row.id);
       continue;
     }
@@ -447,7 +505,7 @@ export async function deliverWebhooks(d: HostDeps): Promise<number> {
         },
         body,
         redirect: 'manual',
-        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        signal: AbortSignal.timeout(POLICY.httpTimeoutMs),
       });
       if (reply.ok) await d.store.markDelivered(row.id);
       else await d.store.retryDelivery(row.id, new Date(Date.now() + backoffMs(row.attempts)));
@@ -463,6 +521,6 @@ export async function deliverWebhooks(d: HostDeps): Promise<number> {
 export async function runWebhooks(d: HostDeps, stop: AbortSignal): Promise<void> {
   while (!stop.aborted) {
     await deliverWebhooks(d).catch((e: unknown) => d.log({ event: 'warning', message: `webhooks: ${errorText(e)}` }));
-    await delay(WEBHOOK_TICK_MS, undefined, { signal: stop }).catch(() => {});
+    await delay(POLICY.webhookTickMs, undefined, { signal: stop }).catch(() => {});
   }
 }

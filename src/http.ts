@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { OrbitError, safeJson } from './error.ts';
 
-// Shared by every HTTP connector: the destinations (Cosmos, Rift) and the API client. One exchange, one retry loop, one
+// Shared by every HTTP connector: the destinations and the API client. One exchange, one retry loop, one
 // reading of a failed reply. Nothing here names a product; a connector supplies its label and its own wire rules.
 
 // Retry-After is seconds or an HTTP date (RFC 9110, section 10.2.3).

@@ -47,7 +47,7 @@ export const configuredCollection = z.strictObject({
   cursor: identifier.optional(),
   destination_sync_mode: destinationSyncMode.optional(),
   primary_key: columns.optional(),
-  // P7.2 D4, P7.3: the destination's own target for this collection: a Cosmos table, a Rift path prefix. The connector
+  // P7.2 D4, P7.3: the destination's own target for this collection: a table, a path prefix. The connector
   // reads it; the core passes it through. Absent, the job's target is used.
   target: identifier.optional(),
 });

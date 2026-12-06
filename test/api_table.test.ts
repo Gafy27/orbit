@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { z } from 'zod';
 import type { Job } from '../src/config.ts';
-import type { Describe } from '../src/destinations/cosmos.ts';
+import type { Describe } from '../src/adapters/cosmos/index.ts';
 import { openDestination, type Table } from '../src/destination.ts';
 import type { Connector, Step } from '../src/connector.ts';
 import { checkJob, runJob, type Ctx } from '../src/jobs.ts';

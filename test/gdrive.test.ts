@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { main } from '../src/cli.ts';
-import { gdriveSettings } from '../src/sources/gdrive.ts';
+import { gdriveSettings } from '../src/adapters/google/gdrive.ts';
 
 // The gdrive source (P6.2, P6.3) end to end: a consent through `orbit auth`, then `orbit run` pushes a fake Drive tree
 // into a fake Rift branch. Both sides are in-memory fakes that answer the routes the connectors call.

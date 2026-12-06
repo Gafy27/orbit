@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { Job } from '../src/config.ts';
-import { openCosmos } from '../src/destinations/cosmos.ts';
+import { openCosmos } from '../src/adapters/cosmos/index.ts';
 
 // The shape a running Cosmos returns for rift/workspaces: `operations`, no `write_mode`.
 const operationsOnly = {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { apiError, type Connector, type Request, type Step } from '../connector.ts';
-import type { Reject } from '../rejects.ts';
-import type { Row } from '../source.ts';
+import { apiError, type Connector, type Request, type Step } from '../../connector.ts';
+import type { Reject } from '../../rejects.ts';
+import type { Row } from '../../source.ts';
 
 // P4.4. One Notion data source, copied into one table. Each page is a row keyed by `page_id` (D7). A run reads the data
 // source's schema first (D6), then queries the pages edited since the saved watermark, oldest first (D3). Notion's own
@@ -10,8 +10,13 @@ import type { Row } from '../source.ts';
 
 const API = 'https://api.notion.com/v1';
 const NOTION_VERSION = '2026-12-01'; // D2: pinned. Moving it changes row shapes, so it is a design change
-const PAGE_SIZE = 100; // D2: the most a query page holds
-const PACE_MS = 350; // D5: about three requests a second, the data source query limit (the plan is not read)
+// P9.1 D4. Notion's product facts, read from this one schema; the defaults are the values the design fixes.
+const limits = z
+  .strictObject({
+    page_size: z.number().int().positive().default(100), // D2: the most a query page holds
+    pace_ms: z.number().int().nonnegative().default(350), // D5: about three requests a second, the data source query limit
+  })
+  .parse({});
 const KEY: [string, ...string[]] = ['page_id']; // D7
 const ORBIT_COLUMNS = ['page_id', 'last_edited_time']; // D7: written by Orbit, so a property may not map onto them
 
@@ -204,7 +209,7 @@ export const notion: Connector<typeof settings> = {
   state: cursor,
   version: 1,
   key: KEY,
-  pace_ms: PACE_MS,
+  pace_ms: limits.pace_ms,
   headers: { 'Notion-Version': NOTION_VERSION }, // D2: every request names the pinned version
 
   // P4.2 D8: the table must hold every column this connector writes.
@@ -225,7 +230,7 @@ export const notion: Connector<typeof settings> = {
       body: {
         filter: windowOf(pos),
         sorts: [{ timestamp: 'last_edited_time', direction: 'ascending' }], // D3: oldest edit first
-        page_size: PAGE_SIZE,
+        page_size: limits.page_size,
         ...(pos.cursor !== null && { start_cursor: pos.cursor }),
       },
       billable: false,
@@ -314,3 +319,7 @@ export const notion: Connector<typeof settings> = {
     return parsed.success && parsed.data.additional_data?.rate_limit_reason === 'public_api_request_blocked' ? 'forbidden' : undefined;
   },
 };
+
+import { notionProvider } from './provider.ts';
+
+export const adapter = { name: 'notion', connectors: { notion }, provider: notionProvider };

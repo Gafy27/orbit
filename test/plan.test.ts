@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { planRequests } from '../src/destinations/cosmos.ts';
+import { planRequests } from '../src/adapters/cosmos/index.ts';
 import type { Item } from '../src/source.ts';
 
 // P1.2 D2 as amended by P4.2 D7: rows are packed in order, and a row too large for any request is rejected, never cut.

@@ -7,7 +7,7 @@ import { after, before, describe, it } from 'node:test';
 import { loadConfig, type Job } from '../src/config.ts';
 import { connectSchema, Outbox, startConnect } from '../src/connect.ts';
 import { integrationSchema } from '../src/providers.ts';
-import { gdriveSettings, gdriveSource } from '../src/sources/gdrive.ts';
+import { gdriveSettings, gdriveSource } from '../src/adapters/google/gdrive.ts';
 import { MAX_SELECTION, openVault, type Fields } from '../src/vault.ts';
 
 // P6.9: a public Google integration (drive.file) and the Picker. The config refuses a restricted scope (L1); the connect flow

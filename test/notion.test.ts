@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { apiSource, type ApiConfig } from '../src/sources/api.ts';
-import { notion } from '../src/connectors/notion.ts';
+import { notion } from '../src/adapters/notion/index.ts';
 import { CONNECTORS } from '../src/connectors.ts';
 import { OrbitError } from '../src/error.ts';
 import type { Job } from '../src/config.ts';

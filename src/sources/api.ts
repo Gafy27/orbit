@@ -62,6 +62,11 @@ export function apiOpen(job: Job, cfg: ApiConfig, env: Env, opts: SourceOpts): A
   return apiSource(job, cfg, env, { grant: { ...opts, env }, fetch: opts.fetch });
 }
 
+// P9.1 D3. An API source reads the account its connector reads: the provider kinds come from the connector, not from the source.
+// Typed by the one field they read: ApiConfig depends on the job types, which depend on this registry entry (a type cycle).
+export const apiAccepts = (cfg: { connector: string }): readonly string[] => CONNECTORS[cfg.connector]?.accepts ?? [];
+export const apiLabel = (cfg: { connector: string }): string => `the ${cfg.connector} source`;
+
 export function apiSource(job: Job, cfg: ApiConfig, env: Env, opts: ApiSourceOpts = {}): ApiSource {
   const connector = opts.connector ?? CONNECTORS[cfg.connector];
   if (!connector) throw apiError('config', `job '${job.name}': unknown connector '${cfg.connector}'`);

@@ -8,7 +8,7 @@ import { targetSchema } from './destination.ts';
 import { OrbitError } from './error.ts';
 import { integrationName, integrationSchema } from './providers.ts';
 import { SERVE_NAME } from './state.ts';
-import { sourceSchema } from './source.ts';
+import { SOURCES, type SourceConnector, sourceSchema } from './source.ts';
 
 export type Env = Record<string, string | undefined>;
 
@@ -103,20 +103,26 @@ const config = z
     message: 'set default_interval or default_schedule, not both',
     path: ['default_schedule'],
   })
-  // A Google source (Drive or Gmail) reads with a connected account (P6.6 D10). A `local:` account names an integration that
-  // must be in the config and be a Google one; a vault id (acct_) is checked against the vault at run time.
+  // A source that reads a connected account (P6.6 D10) names the providers it accepts (P9.1 D3). A `local:` account names an
+  // integration that must be in the config and be one of those; a vault id (acct_) is checked against the vault at run time.
   .superRefine((c, ctx) => {
     c.jobs.forEach((j, i) => {
       if (!('account' in j.source) || j.source.account === undefined || !j.source.account.startsWith('local:')) return;
       const name = j.source.account.slice('local:'.length);
       const integ = c.integrations[name];
       const path = ['jobs', i, 'source', 'account'];
+      const source: Partial<SourceConnector> = SOURCES[j.source.type]; // the generic fields; a built-in leaves them out
+      const who = source.label?.(j.source) ?? `a ${j.source.type} source`;
       // P6.9 D2: only the hosted connect flow shows the Picker, so a `local:` account has nothing picked.
-      if (j.source.type === 'gdrive' && j.source.picked) ctx.addIssue({ code: 'custom', message: `job '${j.name}': picked needs a hosted account (acct_), and ${j.source.account} is local`, path });
+      const refusal = source.localRefusal?.(j.source);
+      if (refusal !== undefined) ctx.addIssue({ code: 'custom', message: `job '${j.name}': ${refusal}, and ${j.source.account} is local`, path });
+      const accepted = source.accepts?.(j.source) ?? [];
       if (integ === undefined) {
         ctx.addIssue({ code: 'custom', message: `job '${j.name}': no integrations entry named '${name}'`, path });
-      } else if (integ.provider !== 'google') {
-        ctx.addIssue({ code: 'custom', message: `job '${j.name}': integration '${name}' is ${integ.provider}, and a Drive or Gmail source needs a google one`, path });
+      } else if (accepted.length === 0) {
+        ctx.addIssue({ code: 'custom', message: `job '${j.name}': ${who} reads no connected account, and ${j.source.account} is local`, path });
+      } else if (!accepted.includes(integ.provider)) {
+        ctx.addIssue({ code: 'custom', message: `job '${j.name}': integration '${name}' is ${integ.provider}, and ${who} needs a ${accepted.join(' or ')} one`, path });
       }
     });
   })

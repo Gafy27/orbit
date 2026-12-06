@@ -8,6 +8,7 @@ import { identifier } from './service_schema.ts';
 import { OrbitError } from './error.ts';
 import {
   accountId,
+  actingQuery,
   browserCookie,
   callbackQuery,
   connectTokenBody,
@@ -21,10 +22,10 @@ import {
   listAccounts,
   listSyncs,
   mintConnectToken,
-  ownerOnly,
   ownerPage,
   removeAccount,
   removeOwnerAccounts,
+  removeOwnerQuery,
   type Out,
   setTenant,
   startConsent,
@@ -62,9 +63,14 @@ export type ApiStore = Pick<
 export type Log = (event: Record<string, unknown>) => void;
 export type Ring = { active: Key; all: Key[] };
 
-const MAX_BODY = 1 << 20; // 1 MiB: a manifest of hundreds of documents fits well inside it
-const MAX_DOCUMENTS = 500;
-const MAX_SECRET = 16 * 1024;
+// The request limits, each default in this one schema. A manifest of hundreds of documents fits well inside the body limit.
+const limits = z
+  .object({
+    maxBodyBytes: z.number().int().positive().default(1 << 20),
+    maxDocuments: z.number().int().positive().default(500),
+    maxSecretBytes: z.number().int().positive().default(16 * 1024),
+  })
+  .parse({});
 
 // ---- keys (P8.2 D2): `orb_<prefix>_<secret>`. The prefix finds the row; the hash of the whole token is compared.
 
@@ -94,8 +100,8 @@ const page = z.object({ limit: z.coerce.number().int().min(1).max(200).default(5
 const runsPage = page.extend({ job: identifier.optional() });
 const eventsPage = page.extend({ after: z.coerce.number().int().min(0).default(0) });
 const applyQuery = z.object({ dry_run: z.stringbool().default(false) });
-const applyBody = z.object({ documents: z.array(z.unknown()).min(1).max(MAX_DOCUMENTS) });
-const secretBody = z.object({ value: z.string().min(1).max(MAX_SECRET) });
+const applyBody = z.object({ documents: z.array(z.unknown()).min(1).max(limits.maxDocuments) });
+const secretBody = z.object({ value: z.string().min(1).max(limits.maxSecretBytes) });
 
 export interface Call {
   key: ApiKeyRow | undefined; // undefined only on the open routes (health and the hosted pages)
@@ -117,6 +123,12 @@ const arg = (c: Call, k: string): string => {
 const tenant = (c: Call): string => {
   if (c.key === undefined) throw new ApiError('internal', 'a route without a key reached a tenant read');
   return c.key.tenant_id;
+};
+// P8.7 D3: the owner an account call acts for. A connect key names one. An admin key names one, or none for the whole tenant.
+const actingOwner = (c: Call, owner: string | undefined): string | null => {
+  if (owner !== undefined) return owner;
+  if (c.key?.scopes.includes('admin')) return null;
+  throw new ApiError('invalid', 'owner is required: name the member whose account this is');
 };
 // The vault's key ring. A missing ring is a 503 that names the variable, never a value.
 const ringOf = (c: Call): Ring => {
@@ -313,10 +325,37 @@ const routes: Route[] = [
   { method: 'GET', path: '/v1/syncs', scope: 'connect', query: ownerPage, run: (c) => listSyncs(c.host, tenant(c), c.query) },
   { method: 'GET', path: '/v1/syncs/{name}', scope: 'connect', run: (c) => getSync(c.host, tenant(c), arg(c, 'name')) },
   { method: 'DELETE', path: '/v1/syncs/{name}', scope: 'connect', write: true, run: (c) => deleteSync(c.host, tenant(c), arg(c, 'name')) },
-  { method: 'GET', path: '/v1/accounts', scope: 'connect', query: ownerOnly, run: (c) => listAccounts(c.host, tenant(c), c.query) },
-  { method: 'GET', path: '/v1/accounts/{account}', scope: 'connect', run: (c) => getAccount(c.host, tenant(c), arg(c, 'account')) },
-  { method: 'DELETE', path: '/v1/accounts/{account}', scope: 'connect', write: true, run: (c) => removeAccount(c.host, tenant(c), arg(c, 'account')) },
-  { method: 'DELETE', path: '/v1/accounts', scope: 'connect', query: ownerOnly, write: true, run: (c) => removeOwnerAccounts(c.host, tenant(c), c.query) },
+  // P8.7 D3, D5: an account is seen by its owner and by the tenant's shared accounts (see actingOwner). A member's removal is one call.
+  {
+    method: 'GET',
+    path: '/v1/accounts',
+    scope: 'connect',
+    query: actingQuery,
+    run: (c) => listAccounts(c.host, tenant(c), actingOwner(c, c.query.owner)),
+  },
+  {
+    method: 'GET',
+    path: '/v1/accounts/{account}',
+    scope: 'connect',
+    query: actingQuery,
+    run: (c) => getAccount(c.host, tenant(c), arg(c, 'account'), actingOwner(c, c.query.owner)),
+  },
+  {
+    method: 'DELETE',
+    path: '/v1/accounts/{account}',
+    scope: 'connect',
+    query: actingQuery,
+    write: true,
+    run: (c) => removeAccount(c.host, tenant(c), arg(c, 'account'), actingOwner(c, c.query.owner)),
+  },
+  {
+    method: 'DELETE',
+    path: '/v1/accounts',
+    scope: 'connect',
+    query: removeOwnerQuery,
+    write: (c) => c.query.dry_run !== true,
+    run: (c) => removeOwnerAccounts(c.host, tenant(c), c.query),
+  },
   { method: 'PUT', path: '/v1/tenant', body: tenantBody, write: true, run: (c) => setTenant(c.host, tenant(c), c.body) },
 ];
 
@@ -373,7 +412,7 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY) throw new ApiError('invalid', `the body is larger than ${MAX_BODY} bytes`);
+    if (size > limits.maxBodyBytes) throw new ApiError('invalid', `the body is larger than ${limits.maxBodyBytes} bytes`);
     chunks.push(chunk as Buffer);
   }
   try {

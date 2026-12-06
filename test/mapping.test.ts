@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { openCosmos } from '../src/destinations/cosmos.ts';
+import { openCosmos } from '../src/adapters/cosmos/index.ts';
 import { rowMapper } from '../src/mapping.ts';
 import type { Row } from '../src/source.ts';
 

@@ -1,11 +1,12 @@
 import { z } from 'zod';
-import type { Env, Job } from '../config.ts';
-import { sourceCollection, type SourceCollection } from '../contract.ts';
-import { OrbitError, safeJson } from '../error.ts';
-import { accountCredential, reconnect } from '../grant.ts';
-import { httpClient, type Reply, type Step } from '../http.ts';
-import { accountRef } from '../providers.ts';
-import type { Batch, Json, Row, Source, SourceOpts } from '../source.ts';
+import type { Env, Job } from '../../config.ts';
+import { sourceCollection, type SourceCollection } from '../../contract.ts';
+import { OrbitError, safeJson } from '../../error.ts';
+import { accountCredential, reconnect } from '../../grant.ts';
+import { httpClient, type Reply, type Step } from '../../http.ts';
+import { accountRef } from '../../oauth.ts';
+import { limits } from './limits.ts';
+import type { Batch, Json, Row, Source, SourceOpts } from '../../source.ts';
 
 // A Gmail mailbox, or the part of it a search selects, read with a person's grant (P6.6 D1). Each message is one row, keyed by
 // its id: its headers, its plain text and the names of its attachments. The source is full refresh: every run lists the
@@ -27,9 +28,7 @@ export type GmailConfig = z.output<typeof gmailSettings>;
 // ---- fixed facts ----------------------------------------------------------------------------------------------------
 
 const API = 'https://gmail.googleapis.com/gmail/v1/users/me';
-const PAGE_SIZE = 500; // messages.list's largest page
 // The most rows one batch carries when the destination names no limit. A destination's own limit lowers it (P6.4 D5).
-const MESSAGES_PER_BATCH = 100;
 // Gmail spends its quota per request; a 403 or 429 that says so is waited out, and any other refusal is final.
 const RATE_LIMITED = /rateLimitExceeded|userRateLimitExceeded|Rate Limit Exceeded|Too many concurrent requests/;
 
@@ -177,7 +176,7 @@ export function gmailSource(job: Job, cfg: GmailConfig, env: Env, opts: SourceOp
     const ids: string[] = [];
     let page: string | undefined;
     do {
-      const q = new URLSearchParams({ maxResults: String(PAGE_SIZE) });
+      const q = new URLSearchParams({ maxResults: String(limits.gmail_page_size) });
       if (cfg.query !== undefined) q.set('q', cfg.query);
       if (page !== undefined) q.set('pageToken', page);
       const r = await call('list messages', `${API}/messages?${q}`);
@@ -223,7 +222,7 @@ export function gmailSource(job: Job, cfg: GmailConfig, env: Env, opts: SourceOp
     // Full refresh: a stored cursor is not read, so every run reads the whole selection. The cursor records how many messages
     // the run had been through when the batch was made, for the state file only.
     async *batches(_after: Json | null, run: { dryRun?: boolean; batch_rows?: number } = {}): AsyncGenerator<Batch> {
-      const limit = Math.max(1, Math.min(run.batch_rows ?? MESSAGES_PER_BATCH, MESSAGES_PER_BATCH));
+      const limit = Math.max(1, Math.min(run.batch_rows ?? limits.gmail_messages_per_batch, limits.gmail_messages_per_batch));
       let rows: Row[] = [];
       let refs: string[] = [];
       let seen = 0;

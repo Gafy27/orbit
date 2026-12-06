@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { apiSource, type ApiConfig } from '../src/sources/api.ts';
-import { sheets } from '../src/connectors/sheets.ts';
+import { sheets } from '../src/adapters/google/sheets.ts';
 import { CONNECTORS } from '../src/connectors.ts';
 import { OrbitError } from '../src/error.ts';
 import type { Job } from '../src/config.ts';

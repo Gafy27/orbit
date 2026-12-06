@@ -1,13 +1,13 @@
 import { z } from 'zod';
-import type { Env } from '../config.ts';
-import type { Destination, DestinationConnector, DestinationOpts, Plan, Sent, Table } from '../destination.ts';
-import type { DestinationDeclaration, DestinationSyncMode } from '../contract.ts';
-import { OrbitError, safeJson } from '../error.ts';
-import { DONE, httpClient, errorBody, retryLevel, retryNow, type Again, type Refusal, type Reply, type RetryLevel, type Step } from '../http.ts';
-import type { Reject } from '../rejects.ts';
-import type { Item, Row } from '../source.ts';
-import { envName, httpUrl, name } from '../schema.ts';
-import { pack } from '../batch.ts';
+import type { Env } from '../../config.ts';
+import type { Destination, DestinationConnector, DestinationOpts, Plan, Sent, Table } from '../../destination.ts';
+import type { DestinationDeclaration, DestinationSyncMode } from '../../contract.ts';
+import { OrbitError, safeJson } from '../../error.ts';
+import { DONE, httpClient, errorBody, retryLevel, retryNow, type Again, type Refusal, type Reply, type RetryLevel, type Step } from '../../http.ts';
+import type { Reject } from '../../rejects.ts';
+import type { Item, Row } from '../../source.ts';
+import { envName, httpUrl, name } from '../../schema.ts';
+import { pack } from '../../batch.ts';
 
 // The Cosmos connector (P1.2, P7.3). Everything lake- and Cosmos-specific lives in this file: /describe, replay safety,
 // Prefer, the schema revision, per-row lake status. The core sees only the Destination seam. The retry loop and the
@@ -32,8 +32,9 @@ export type CosmosSettings = z.output<typeof cosmosSettings>;
 // Some Cosmos builds report `operations.upsert.allowed` and no `write_mode`. An allowed upsert is the same thing as
 // `write_mode: upsert`, so that is what Orbit reads. A table that says neither is not an error here: it is described as
 // append-only, and no sync mode is offered for it (P7.2 D7).
+// P9.1 D4. Cosmos's product facts, read from this one schema; the defaults are the values Cosmos takes.
 // 1000 records is Cosmos's own cap per Write (P1.2 D3); a /describe that names a lower one wins.
-const COSMOS_MAX_ROWS = 1000;
+const limits = z.strictObject({ max_rows: z.number().int().positive().default(1000) }).parse({});
 const describeSchema = z
   .looseObject({
     kind: z.enum(['operational', 'lake']),
@@ -43,7 +44,7 @@ const describeSchema = z
     columns: z.array(z.looseObject({ name: z.string(), type: z.string() })),
     schema_revision: z.number().int(),
     limits: z
-      .looseObject({ max_body_rows: z.number().int().positive().default(COSMOS_MAX_ROWS) })
+      .looseObject({ max_body_rows: z.number().int().positive().default(limits.max_rows) })
       .prefault({}),
   })
   .refine((d) => d.key.every((k) => d.columns.some((c) => c.name === k)), {
@@ -246,3 +247,5 @@ export const cosmosDestination: DestinationConnector<typeof cosmosSettings> = {
   settings: cosmosSettings,
   open: openCosmos,
 };
+
+export const adapter = { name: 'cosmos', destinations: { cosmos: cosmosDestination } };

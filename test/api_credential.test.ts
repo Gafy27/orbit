@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { apiClient, staticCredential } from '../src/sources/api_client.ts';
-import { adapters } from '../src/providers.ts';
+import { providerOf } from '../src/providers.ts';
 import { httpClient } from '../src/http.ts';
 import type { Credential } from '../src/auth.ts';
 import type { Connector, Request } from '../src/connector.ts';
@@ -68,7 +68,7 @@ describe('google account lookup for a Sheets-only grant', () => {
       return new Response(JSON.stringify({ sub: '1234', email: 'me@example.com' }), { status: 200 });
     }) as typeof fetch;
     const http = httpClient({ label: 'test', fetch: fetchFn, retry: { base_ms: 1, cap_ms: 5 } });
-    const subject = await adapters.google.subject(http, { access_token: 't' } as never, [
+    const subject = await providerOf('google').subject(http, { access_token: 't' } as never, [
       'https://www.googleapis.com/auth/spreadsheets.readonly',
       'openid',
       'https://www.googleapis.com/auth/userinfo.email',

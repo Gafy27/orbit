@@ -7,10 +7,13 @@ import type { Env } from './config.ts';
 import { clientOf, expiring, redeem, type Change, type Log } from './grant.ts';
 import { OrbitError, safeJson } from './error.ts';
 import { httpClient, type HttpClient } from './http.ts';
-import { adapters, integrationName, type Integration } from './providers.ts';
+import { findProvider, integrationName, providerOf, type Integration } from './providers.ts';
 import { envName } from './schema.ts';
-import { pickBody, pickerPage, PICK_BODY_MAX } from './picker.ts';
-import { openVault, type Fields, type Public } from './vault.ts';
+import { openVault, selection, type Fields, type Public } from './vault.ts';
+
+// P6.9 D5. The ids the browser posts back from the Picker, and the most a body may hold.
+const pickBody = z.strictObject({ ids: selection });
+const PICK_BODY_MAX = 64 * 1024;
 
 // P6.8. A host's backend starts a consent with a server key; the user's browser visits only the start and callback pages.
 // Sessions, attempts and the event outbox are kept in memory: a restart drops them (a known gap, see the P6.8 changelog).
@@ -173,7 +176,7 @@ export async function startConnect(cfg: ConnectConfig, deps: ConnectDeps): Promi
     const integ = s === undefined ? undefined : deps.integrations[s.integration];
     if (s === undefined || integ === undefined || s.started || s.used || Date.now() > s.expires) return page(res, 400, GENERIC);
     s.started = true;
-    const adapter = adapters[integ.provider];
+    const adapter = providerOf(integ.provider);
     const state = randomBytes(32).toString('base64url');
     s.verifier = adapter.pkce ? randomBytes(32).toString('base64url') : undefined; // B-11: only where the provider takes PKCE
     byState.set(sha(state), sha(sid));
@@ -254,7 +257,10 @@ export async function startConnect(cfg: ConnectConfig, deps: ConnectDeps): Promi
     const s = sessions.get(sha(sid));
     const integ = s === undefined ? undefined : deps.integrations[s.integration];
     const key = pickerKeys.get(s?.integration ?? '');
-    if (s?.pick === undefined || integ?.picker === undefined || key === undefined || !bound(req, s) || Date.now() > s.expires) return page(res, 400, GENERIC);
+    const view = integ === undefined ? undefined : findProvider(integ.provider)?.picker; // the provider's Picker page, if it has one
+    if (s?.pick === undefined || integ?.picker === undefined || view === undefined || key === undefined || !bound(req, s) || Date.now() > s.expires) {
+      return page(res, 400, GENERIC);
+    }
 
     if (req.method === 'GET') {
       res.writeHead(200, {
@@ -263,7 +269,7 @@ export async function startConnect(cfg: ConnectConfig, deps: ConnectDeps): Promi
         'Referrer-Policy': 'no-referrer',
         'Content-Security-Policy': "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       });
-      return res.end(pickerPage({ token: s.pick.token, key, appId: integ.picker.app_id }));
+      return res.end(view.page({ token: s.pick.token, key, appId: integ.picker.app_id }));
     }
     if (req.method !== 'POST') return send(res, 405, { error: 'method_not_allowed' });
 

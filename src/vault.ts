@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import type { Env } from './config.ts';
 import { OrbitError, safeJson } from './error.ts';
-import { PROVIDER_KINDS, integrationName } from './providers.ts';
+import { integrationName } from './oauth.ts';
+import { providerKind } from './providers.ts';
 
 // P6.7 D10 (one operator) with D5, D7, D8. Each account is one sealed JSON file under <state>/accounts/, written atomically.
 // A save is compare-and-set on the version; a lease with an expiry keeps two processes from refreshing one account at once.
@@ -20,7 +21,7 @@ export const selection = z.array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/, 'a p
 const Stored = z
   .strictObject({
     integration: integrationName,
-    provider: z.enum(PROVIDER_KINDS),
+    provider: z.lazy(() => providerKind),
     owner: z.string().min(1).optional(), // P6.8: the host's id for its user; absent for a `local:` account
     subject: z.strictObject({ id: z.string().min(1), label: z.string() }),
     scopes: z.array(z.string().min(1)),

@@ -1,9 +1,8 @@
 import type { z } from 'zod';
 import type { Env, Job } from './config.ts';
 import type { DestinationDeclaration, DestinationSyncMode } from './contract.ts';
-import { cosmosDestination } from './destinations/cosmos.ts';
+import { merged } from './adapters/index.ts';
 import { httpDestination } from './destinations/http.ts';
-import { riftDestination } from './destinations/rift.ts';
 import type { RetryNotice } from './http.ts';
 import type { Reject } from './rejects.ts';
 import type { Json, Payload } from './source.ts';
@@ -46,7 +45,7 @@ export interface Plan {
 }
 
 // P7.2 D3, D6: what a batch is written as, and the cursor the destination may record with it. `cursor_after` is opaque
-// to the destination; a connector that acknowledges by commit (Rift, P6.4 D5) carries it in that commit.
+// to the destination; a connector that acknowledges by commit (P6.4 D5) carries it in that commit.
 export interface SendOpts {
   sync_mode: DestinationSyncMode;
   cursor_after: Json;
@@ -56,8 +55,8 @@ export interface SendOpts {
 }
 
 // The seams the runner passes in: the HTTP function and retry policy are test seams; onRetry feeds the run's counters.
-// `collection_target` is the destination-specific target of the one collection the run takes (P7.2 D4): a Cosmos table,
-// a Rift path prefix. Absent, the job's own target is used.
+// `collection_target` is the destination-specific target of the one collection the run takes (P7.2 D4): a table,
+// a path prefix. Absent, the job's own target is used.
 export interface DestinationOpts {
   fetch?: typeof fetch;
   retry?: Record<string, unknown>;
@@ -88,7 +87,8 @@ export interface DestinationConnector<S extends z.ZodObject = z.ZodObject> exten
 }
 
 // One entry per destination type. A job's `target.type` must be a key; the config reads the schemas from here.
-export const DESTINATIONS = { cosmos: cosmosDestination, rift: riftDestination, http: httpDestination };
+// The protocol built-in (HTTP) is named here; each product's destinations come from its adapter (P9.1 D1, D2).
+export const DESTINATIONS = { ...merged('destinations'), http: httpDestination };
 
 export const targetSchema = byType('target', DESTINATIONS);
 

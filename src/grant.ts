@@ -5,7 +5,7 @@ import type { Credential } from './auth.ts';
 import type { Env } from './config.ts';
 import { OrbitError } from './error.ts';
 import { httpClient, type HttpClient } from './http.ts';
-import { adapters, call, type Client, type Grant, type Integration, type ProviderKind, type Subject, type Tokens } from './providers.ts';
+import { call, providerOf, type Client, type Grant, type Integration, type Subject, type Tokens } from './providers.ts';
 import { openVault, type Account, type AccountView, type Fields, type Vault, type Written } from './vault.ts';
 
 // P6.6. A person consents once; Orbit renews the access token without that person. The token provider hands out access
@@ -79,7 +79,7 @@ const missingError = (id: string): OrbitError =>
 // ---- small helpers ---------------------------------------------------------------------------------------------------
 
 const fresh = (a: Access): boolean => a.expires_at - Date.now() > EXPIRY_MARGIN_MS;
-// A reply without expires_in is treated as already expiring, so the next use renews it (B-13: Notion's lifetime is unknown).
+// A reply without expires_in is treated as already expiring, so the next use renews it (B-13: a provider may not say its lifetime).
 export const expiring = (t: Tokens): Access =>({ token: t.access_token, expires_at: Date.now() + (t.expires_in ?? 0) * 1000 });
 
 const need = (env: Env, name: string): string => {
@@ -171,7 +171,7 @@ async function resolve(id: string, deps: GrantDeps, mode: Mode): Promise<Access>
 // got in first. A refused refresh marks the account dead, unless the stored version has moved on (P6.6 D7, L4).
 async function refresh(rec: Account, vault: Vault, deps: GrantDeps, holder: string): Promise<Access | undefined> {
   const integ = integrationOf(rec, deps);
-  const adapter = adapters[rec.provider];
+  const adapter = providerOf(rec.provider);
   const http = httpClient({ label: `${rec.id} (${rec.provider})`, fetch: deps.fetch, retry: deps.retry });
   const req = adapter.tokenRequest(clientOf(integ, deps.env), { refresh_token: rec.refresh_token });
   const sent = await call(http, 'refresh', req.url, req.init, adapter.parse, adapter.refusal);
@@ -273,14 +273,14 @@ export const redeem = (integ: Integration, env: Env, http: HttpClient, grant: Gr
 
 // The same checks for any client: the file mode (redeem) and the hosted connect (P8.5 D2) both call it.
 export async function exchangeCode(
-  provider: ProviderKind,
+  provider: string,
   client: Client,
   scopes: readonly string[],
   http: HttpClient,
   grant: Grant,
   fix: string,
 ): Promise<{ tokens: Tokens & { refresh_token: string }; subject: Subject }> {
-  const adapter = adapters[provider];
+  const adapter = providerOf(provider);
   const req = adapter.tokenRequest(client, grant);
   const sent = await call(http, 'code exchange', req.url, req.init, adapter.parse, adapter.refusal);
   if (!sent.ok) throw new OrbitError('auth', `${provider} refused the authorization code (${sent.reason})`);
@@ -305,7 +305,7 @@ export async function exchangeCode(
 export async function consent(name: string, deps: ConsentDeps): Promise<string> {
   const integ = deps.integrations[name];
   if (integ === undefined) throw new OrbitError('config', `no integrations entry named '${name}'`);
-  const adapter = adapters[integ.provider];
+  const adapter = providerOf(integ.provider);
   const client = clientOf(integ, deps.env);
   const id = `local:${name}`;
   const vault = openVault(deps.stateDir, deps.env);

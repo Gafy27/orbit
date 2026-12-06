@@ -99,7 +99,7 @@ const failed = (ctx: Ctx, job: Job, e: unknown, extra: Record<string, unknown> =
 };
 
 // The destination a job names, opened with the run's seams. `onRetry` feeds the run's retry counter. The one collection a
-// run takes may name its own target (P7.2 D4): a Cosmos table or a Rift prefix.
+// run takes may name its own target (P7.2 D4): a table or a path prefix.
 const destination = (job: Job, ctx: Ctx, onRetry?: (n: RetryNotice) => void): Destination =>
   ctx.openDestination(job, ctx.env, { fetch: ctx.fetch, retry: ctx.retry, onRetry, collection_target: job.collections?.[0]?.target });
 
