@@ -1,5 +1,6 @@
 import { Cron } from 'croner';
-import type { Cadence, Job } from './config.ts';
+import { z } from 'zod';
+import { type Cadence, duration, type Job } from './config.ts';
 import { SOURCES } from './source.ts';
 
 // Cron ticks sampled to find the shortest gap. Ordinary expressions repeat well within this many ticks.
@@ -23,6 +24,25 @@ export function ticksDuring(cadence: Cadence, timezone: string, start: Date, end
   let count = 0;
   for (let t = next(start); t !== null && t < end; t = next(t)) count++;
   return count;
+}
+
+// P8.6 D1: the next due time after a run that was due at `scheduled` and ends at `now`. An interval counts from the scheduled time,
+// not from the finish, so a long run does not drift it. Ticks that passed during the run, or while no worker ran, are skipped: one
+// run, not a backlog. A cron expression names clock times, so its next match after `now` is the same rule. Not yet due: unchanged.
+export function nextDue(cadence: Cadence, timezone: string, scheduled: Date, now: Date): Date | null {
+  if (scheduled > now) return scheduled;
+  if (cadence.kind === 'cron') return nextTick(cadence, timezone)(now);
+  const step = cadence.seconds * 1000;
+  return new Date(scheduled.getTime() + (Math.floor((now.getTime() - scheduled.getTime()) / step) + 1) * step);
+}
+
+// The schedule a stored job's spec declares (P8.6). A spec with neither field is manual (P5.1 D2).
+const scheduleFields = z.object({ interval: z.string().optional(), schedule: z.string().optional() });
+export function cadenceOfSpec(spec: unknown): Cadence | null {
+  const s = scheduleFields.parse(spec);
+  if (s.interval !== undefined) return { kind: 'interval', seconds: duration.parse(s.interval) };
+  if (s.schedule !== undefined) return { kind: 'cron', expression: s.schedule };
+  return null;
 }
 
 // The shortest gap between two runs, in seconds: the interval, or the closest pair of cron ticks from `now`.

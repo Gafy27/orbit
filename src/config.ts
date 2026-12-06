@@ -22,7 +22,7 @@ const name = z.string().min(1);
 // A whole number and a unit: 30s, 5m, 1h, 1d. This table is the only place the units are spelled out.
 const UNIT_SECONDS = { s: 1, m: 60, h: 3_600, d: 86_400 } as const;
 const MIN_INTERVAL_SECONDS = 1; // the floor every source shares: below it serve would busy-loop (P5.1 D7)
-const duration = z
+export const duration = z
   .string()
   .regex(new RegExp(`^\\d+[${Object.keys(UNIT_SECONDS).join('')}]$`), 'a duration such as 30s, 5m, 1h or 1d')
   .transform((s) => Number(s.slice(0, -1)) * UNIT_SECONDS[s.slice(-1) as keyof typeof UNIT_SECONDS])
@@ -37,7 +37,7 @@ const isCron = (expression: string): boolean => {
     return false;
   }
 };
-const cron = z
+export const cron = z
   .string()
   .refine((s) => s.trim().split(/\s+/).length === 5, 'five fields: minute hour day-of-month month day-of-week')
   .refine(isCron, 'not a valid cron expression');
@@ -51,7 +51,7 @@ const isTimezone = (tz: string): boolean => {
     return false;
   }
 };
-const timezone = z.string().refine(isTimezone, 'an IANA timezone such as UTC or America/Buenos_Aires');
+export const timezone = z.string().refine(isTimezone, 'an IANA timezone such as UTC or America/Buenos_Aires');
 
 // `manual` opts a job out of the default. Two schedule fields on one job, or both defaults, is an error.
 const job = z
@@ -81,6 +81,9 @@ const job = z
     message: 'a manual job has no interval or schedule',
     path: ['manual'],
   });
+
+// The job's own schema, exported for a stored job: the service resolves its connections into this shape (P8.4 D4).
+export const jobSchema = job;
 
 const config = z
   .strictObject({

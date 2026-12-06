@@ -7,9 +7,27 @@ import { OrbitError, toOrbitError } from './error.ts';
 import { rowMapper } from './mapping.ts';
 import { rejectLog, type Reject } from './rejects.ts';
 import type { Batch, Json, Payload, Source, SourceOpts } from './source.ts';
+import type { Where } from './error.ts';
 import { loadCursor, resetState, saveCursor, withLock } from './state.ts';
 
 export type Log = (event: Record<string, unknown>) => void;
+
+// Where a run keeps what it resumes from: the cursor, the rejects and the exclusion of a second run of the same job (P8.1 D4).
+// The file implementation is `fileState`; the worker supplies one backed by Postgres and its lease (P8.6 D2).
+export interface RunState {
+  load(): Promise<Json | null>;
+  // Called after the destination acknowledged a batch. Throws when the run no longer holds the job.
+  save(cursor: Json): Promise<void>;
+  rejects(runId: string): { path?: string; append(rows: Reject[]): void | Promise<void> };
+  exclusive<T>(work: () => Promise<T>): Promise<T>;
+}
+
+export const fileState = (stateDir: string, job: string): RunState => ({
+  load: async () => loadCursor(stateDir, job),
+  save: async (cursor) => saveCursor(stateDir, job, cursor),
+  rejects: (runId) => rejectLog(stateDir, job, runId),
+  exclusive: (work) => withLock(stateDir, job, work),
+});
 
 export interface Ctx {
   env: Env;
@@ -21,12 +39,22 @@ export interface Ctx {
   openDestination: (job: Job, env: Env, opts: DestinationOpts) => Destination;
   fetch?: typeof fetch;
   retry?: DestinationOpts['retry'];
+  state?: RunState; // absent: the files in stateDir
+  stop?: AbortSignal; // a stop was asked (P5.2 D3, P8.6 D6): the run ends before its next batch
 }
 
 export interface RunOpts {
   dryRun?: boolean;
   // serve (P5.1 D3): a job lock that `orbit run` holds skips the tick. Nothing ran, so there is no summary line.
   onLocked?: 'fail' | 'skip';
+  runId?: string; // the run row the worker already wrote when it claimed the job (P8.6 D1)
+}
+
+// What a run ended with: its exit code, the failure's class when it failed, and the summary line the run logged.
+export interface RunResult {
+  exit: number;
+  reason?: Where;
+  summary: Record<string, unknown>;
 }
 
 // ---- run counters and the summary line (P3.1 D1) ---------------------------
@@ -121,8 +149,8 @@ const previewRequest = (req: Payload[]) => ({
 const previewOf = (plan: Plan) => plan.requests.map((req, i) => ({ ...previewRequest(req), ...plan.details?.[i] }));
 
 // The one batch loop, shared by `run` and `run --dry-run` (P3.1 D2). Only the send and the writes differ.
-async function drain(job: Job, ctx: Ctx, run: Run, dry: boolean): Promise<void> {
-  run.cursor = loadCursor(ctx.stateDir, job.name);
+async function drain(job: Job, ctx: Ctx, run: Run, dry: boolean, state: RunState): Promise<void> {
+  run.cursor = await state.load();
   const dest = destination(job, ctx, (n) => {
     run.counts.retries++;
     ctx.log({ event: 'retry', job: job.name, run_id: run.id, ...n });
@@ -139,11 +167,12 @@ async function drain(job: Job, ctx: Ctx, run: Run, dry: boolean): Promise<void> 
   if (unsafe) throw new OrbitError('destination', unsafe);
 
   const mapper = rowMapper(table, { rename: job.mapping, typed: source.valuesAreStrings ?? false });
-  const rejects = rejectLog(ctx.stateDir, job.name, run.id);
+  const rejects = state.rejects(run.id);
   const overBudget = () => run.counts.rows_rejected > job.max_rejects_per_run;
 
   try {
     for await (const batch of fromSource(source, run.cursor, dry, table.max_batch.rows)) {
+      if (ctx.stop?.aborted) throw new OrbitError('stopped', 'a stop was asked: the run ends before this batch');
       run.counts.rows_read += batch.rows.length + (batch.files?.length ?? 0);
       if (batch.lag_seconds !== undefined) run.lag_seconds = batch.lag_seconds;
 
@@ -174,7 +203,7 @@ async function drain(job: Job, ctx: Ctx, run: Run, dry: boolean): Promise<void> 
       run.counts.rows_sent += sent.sent;
       run.counts.rows_key_exists += sent.key_exists;
       run.counts.rows_rejected += rejected.length;
-      if (!dry) rejects.append(rejected); // recorded even when this batch is the one that stops the run
+      if (!dry) await rejects.append(rejected); // recorded even when this batch is the one that stops the run
 
       if (plan) {
         ctx.log({
@@ -191,7 +220,7 @@ async function drain(job: Job, ctx: Ctx, run: Run, dry: boolean): Promise<void> 
       }
       if (overBudget()) throw rejectsError(job, run.counts.rows_rejected, rejects.path);
 
-      saveCursor(ctx.stateDir, job.name, batch.cursorAfter); // only after every request was acknowledged
+      await state.save(batch.cursorAfter); // only after every request was acknowledged
       run.cursor = batch.cursorAfter;
       ctx.log({ event: 'batch', job: job.name, run_id: run.id, rows_read: batch.rows.length, rows_sent: sent.sent, rows_rejected: rejected.length });
     }
@@ -207,22 +236,21 @@ async function drain(job: Job, ctx: Ctx, run: Run, dry: boolean): Promise<void> 
   if (dry ? overBudget() : run.counts.rows_rejected > 0) throw rejectsError(job, run.counts.rows_rejected, file);
 }
 
-// Exactly one summary line per job, however the job ends. Returns the job's exit code.
-export async function runJob(job: Job, ctx: Ctx, opts: RunOpts = {}): Promise<number> {
-  const run: Run = { id: randomUUID(), started: performance.now(), counts: counts.parse({}), cursor: null };
+// Exactly one summary line per job, however the job ends. Returns what the run ended with.
+export async function runJob(job: Job, ctx: Ctx, opts: RunOpts = {}): Promise<RunResult> {
+  const run: Run = { id: opts.runId ?? randomUUID(), started: performance.now(), counts: counts.parse({}), cursor: null };
+  const state = ctx.state ?? fileState(ctx.stateDir, job.name);
   let err: OrbitError | undefined;
   try {
-    await (opts.dryRun
-      ? drain(job, ctx, run, true)
-      : withLock(ctx.stateDir, job.name, () => drain(job, ctx, run, false)));
+    await (opts.dryRun ? drain(job, ctx, run, true, state) : state.exclusive(() => drain(job, ctx, run, false, state)));
   } catch (e) {
     if (opts.onLocked === 'skip' && toOrbitError(e).where === 'locked') {
       ctx.log({ event: 'skipped', job: job.name, reason: 'locked' });
-      return toOrbitError(e).exit;
+      return { exit: toOrbitError(e).exit, summary: {} };
     }
     err = failed(ctx, job, e, { run_id: run.id, cursor: run.cursor });
   }
-  ctx.log({
+  const line = {
     ...summary.parse({
       event: 'summary',
       job: job.name,
@@ -234,8 +262,9 @@ export async function runJob(job: Job, ctx: Ctx, opts: RunOpts = {}): Promise<nu
       ...(run.lag_seconds !== undefined && { lag_seconds: run.lag_seconds }),
     }),
     ...run.stats?.(), // requests, waited_ms and the connector's counters; zod's summary shape does not list them
-  });
-  return err?.exit ?? 0;
+  };
+  ctx.log(line);
+  return { exit: err?.exit ?? 0, reason: err?.where, summary: line };
 }
 
 export async function checkJob(job: Job, ctx: Ctx): Promise<number> {

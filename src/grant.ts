@@ -5,7 +5,7 @@ import type { Credential } from './auth.ts';
 import type { Env } from './config.ts';
 import { OrbitError } from './error.ts';
 import { httpClient, type HttpClient } from './http.ts';
-import { adapters, call, type Client, type Integration, type Subject, type Tokens } from './providers.ts';
+import { adapters, call, type Client, type Grant, type Integration, type ProviderKind, type Subject, type Tokens } from './providers.ts';
 import { openVault, type Account, type AccountView, type Fields, type Vault, type Written } from './vault.ts';
 
 // P6.6. A person consents once; Orbit renews the access token without that person. The token provider hands out access
@@ -268,29 +268,34 @@ export function accountReport(ids: string[], deps: GrantDeps): Record<string, un
 
 // The code exchange and the checks every consent makes, loopback or hosted (P6.6 D9, P6.8 D3): a refresh token must come back,
 // the required scopes must be granted, and the provider must say who granted them. `fix` tells the person what to do next.
-export async function redeem(
-  integ: Integration,
-  env: Env,
+export const redeem = (integ: Integration, env: Env, http: HttpClient, grant: Grant, fix: string) =>
+  exchangeCode(integ.provider, clientOf(integ, env), integ.scopes, http, grant, fix);
+
+// The same checks for any client: the file mode (redeem) and the hosted connect (P8.5 D2) both call it.
+export async function exchangeCode(
+  provider: ProviderKind,
+  client: Client,
+  scopes: readonly string[],
   http: HttpClient,
-  grant: { code: string; verifier?: string; redirect: string },
+  grant: Grant,
   fix: string,
 ): Promise<{ tokens: Tokens & { refresh_token: string }; subject: Subject }> {
-  const adapter = adapters[integ.provider];
-  const req = adapter.tokenRequest(clientOf(integ, env), grant);
+  const adapter = adapters[provider];
+  const req = adapter.tokenRequest(client, grant);
   const sent = await call(http, 'code exchange', req.url, req.init, adapter.parse, adapter.refusal);
-  if (!sent.ok) throw new OrbitError('auth', `${integ.provider} refused the authorization code (${sent.reason})`);
+  if (!sent.ok) throw new OrbitError('auth', `${provider} refused the authorization code (${sent.reason})`);
   const tokens = sent.value;
   const refresh_token = tokens.refresh_token;
   if (refresh_token === undefined) {
-    throw new OrbitError('auth', `${integ.provider} sent no refresh token. Remove Orbit's access in your ${integ.provider} account settings and ${fix}`);
+    throw new OrbitError('auth', `${provider} sent no refresh token. Remove Orbit's access in your ${provider} account settings and ${fix}`);
   }
   // P6.6 D9: with granular consent the provider may grant fewer scopes; a required one that is missing fails the connect.
   const granted = tokens.scope?.split(' ');
-  const missing = integ.scopes.filter((s) => granted !== undefined && !granted.includes(s));
+  const missing = scopes.filter((s) => granted !== undefined && !granted.includes(s));
   if (missing.length > 0) {
     throw new OrbitError('auth', `the grant lacks scope(s) ${missing.join(' ')}; nothing was stored. ${fix}`, { details: { reason: 'scope_missing' } });
   }
-  const who = await adapter.subject(http, tokens, integ.scopes);
+  const who = await adapter.subject(http, tokens, scopes);
   if (!who.ok) throw new OrbitError('auth', `could not read who granted access (${who.reason}); nothing was stored`);
   return { tokens: { ...tokens, refresh_token }, subject: who.value };
 }

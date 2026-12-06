@@ -2,19 +2,20 @@ import { readFileSync } from 'node:fs';
 import { Client } from 'pg';
 import { z } from 'zod';
 import { OrbitError } from './error.ts';
+import { SERVICE_STEPS, type Step } from './service_schema.ts';
 
 // P6.7 D6: the vault's Postgres schema. Only `migrate` (run by `orbit vault migrate`) changes it. `checkVersion` is what serve
-// and run call before they start, and they refuse any version but the one this build was made for (L5). The schema holds
-// the vault's tables and nothing else; the vault's role should own nothing outside it.
+// and run call before they start, and they refuse any version but the one this build was made for (L5). The service tables
+// (P8.1) are steps in the same schema, so the same migrate covers both. `checkAtLeast` is what the service calls (P8.1 D6).
 
 export const DEFAULT_SCHEMA = 'orbit';
 
-const schemaName = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/, 'a lowercase name: letters, digits and "_", not starting with a digit');
+export const schemaName = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/, 'a lowercase name: letters, digits and "_", not starting with a digit');
 const dsnUrl = z.url({ protocol: /^postgres(ql)?$/ });
 
 // One step per version, applied in order inside one transaction: a step that fails leaves the database at the version before it.
 // The schema name is checked by `schemaName`, so it is safe to place in the SQL as a quoted identifier.
-const STEPS: { version: number; sql: (s: string) => string }[] = [
+const VAULT_STEPS: Step[] = [
   {
     version: 1,
     sql: (s) => `
@@ -86,11 +87,13 @@ const STEPS: { version: number; sql: (s: string) => string }[] = [
   },
 ];
 
-// The version this build runs. Each step above is one version; a new step is a new version.
+const STEPS: Step[] = [...VAULT_STEPS, ...SERVICE_STEPS];
+
+// The version this build runs. Each step is one version; a new step is a new version.
 export const SCHEMA_VERSION = STEPS.at(-1)?.version ?? 0;
 
 // Version 0 is "no vault schema yet". A missing table or an empty row reads as 0.
-async function versionIn(c: Client, s: string): Promise<number> {
+async function versionIn(c: Pick<Client, 'query'>, s: string): Promise<number> {
   const found = await c.query<{ t: string | null }>('select to_regclass($1) as t', [`"${s}".schema_version`]);
   if (found.rows[0]?.t == null) return 0;
   const row = await c.query<{ version: number }>(`select version from "${s}".schema_version`);
@@ -98,7 +101,7 @@ async function versionIn(c: Client, s: string): Promise<number> {
 }
 
 // The CA is the one that signed the database server's certificate (Supabase: its Root 2021 CA). Verification is never off.
-function caOf(caFile: string): string {
+export function caOf(caFile: string): string {
   let pem: string;
   try {
     pem = readFileSync(caFile, 'utf8');
@@ -110,7 +113,7 @@ function caOf(caFile: string): string {
 }
 
 // Runs `work` on a verified TLS connection. A database error becomes a state error carrying its SQLSTATE; the DSN never appears.
-async function withClient<T>(dsn: string, caFile: string, work: (c: Client) => Promise<T>): Promise<T> {
+export async function withClient<T>(dsn: string, caFile: string, work: (c: Client) => Promise<T>): Promise<T> {
   const parsed = dsnUrl.safeParse(dsn);
   if (!parsed.success) throw new OrbitError('config', 'the vault DSN must be a postgres:// URL');
   const c = new Client({ connectionString: dsn, ssl: { ca: caOf(caFile), rejectUnauthorized: true }, application_name: 'orbit/vault' });
@@ -128,43 +131,63 @@ async function withClient<T>(dsn: string, caFile: string, work: (c: Client) => P
 
 // `orbit vault migrate`: brings the schema to SCHEMA_VERSION. A transaction-level advisory lock makes two concurrent migrations
 // queue, and a transaction lock releases itself, so it is safe behind a transaction pooler (P6.7 D6). Returns the version reached.
-export async function migrate(dsn: string, caFile: string, schema: string = DEFAULT_SCHEMA): Promise<number> {
+const validSchema = (schema: string): string => {
   const s = schemaName.safeParse(schema);
   if (!s.success) throw new OrbitError('config', `vault schema: ${z.prettifyError(s.error)}`);
-  return withClient(dsn, caFile, async (c) => {
-    await c.query('begin');
-    try {
-      await c.query('select pg_advisory_xact_lock(hashtext($1))', [`orbit.vault.${s.data}`]);
-      const current = await versionIn(c, s.data);
-      if (current > SCHEMA_VERSION) {
-        throw new OrbitError('config', `schema ${s.data} is at version ${current}; this Orbit knows ${SCHEMA_VERSION}. Upgrade Orbit; never downgrade the schema`);
-      }
-      for (const step of STEPS.filter((x) => x.version > current)) {
-        await c.query(step.sql(`"${s.data}"`));
-        await c.query(
-          `insert into "${s.data}".schema_version (singleton, version) values (true, $1)
-           on conflict (singleton) do update set version = excluded.version, applied_at = now()`,
-          [step.version],
-        );
-      }
-      await c.query('commit');
-      return SCHEMA_VERSION;
-    } catch (e) {
-      await c.query('rollback').catch(() => {});
-      throw e;
+  return s.data;
+};
+
+export async function migrate(dsn: string, caFile: string, schema: string = DEFAULT_SCHEMA): Promise<number> {
+  const s = validSchema(schema);
+  return withClient(dsn, caFile, (c) => migrateClient(c, s));
+}
+
+// The migration on an open client. `upTo` stops early; the upgrade test uses it to build an older schema. Returns the version reached.
+export async function migrateClient(c: Client, schema: string, upTo: number = SCHEMA_VERSION): Promise<number> {
+  const s = validSchema(schema);
+  await c.query('begin');
+  try {
+    await c.query('select pg_advisory_xact_lock(hashtext($1))', [`orbit.vault.${s}`]);
+    const current = await versionIn(c, s);
+    if (current > SCHEMA_VERSION) {
+      throw new OrbitError('config', `schema ${s} is at version ${current}; this Orbit knows ${SCHEMA_VERSION}. Upgrade Orbit; never downgrade the schema`);
     }
-  });
+    let reached = current;
+    for (const step of STEPS.filter((x) => x.version > current && x.version <= upTo)) {
+      await c.query(step.sql(`"${s}"`));
+      await c.query(
+        `insert into "${s}".schema_version (singleton, version) values (true, $1)
+         on conflict (singleton) do update set version = excluded.version, applied_at = now()`,
+        [step.version],
+      );
+      reached = step.version;
+    }
+    await c.query('commit');
+    return reached;
+  } catch (e) {
+    await c.query('rollback').catch(() => {});
+    throw e;
+  }
+}
+
+// What the service API and worker call before they start (P8.1 D6). An older schema is refused; a newer one is accepted, because
+// steps are additive and this build keeps working on it. Reads only.
+export async function checkAtLeast(c: Pick<Client, 'query'>, schema: string): Promise<void> {
+  const s = validSchema(schema);
+  const current = await versionIn(c, s);
+  if (current < SCHEMA_VERSION) {
+    throw new OrbitError('config', `schema ${s} is at version ${current}, this Orbit needs at least ${SCHEMA_VERSION}; run the migration first`);
+  }
 }
 
 // What serve and run call before they start (L5). Reads only; never alters the schema.
 export async function checkVersion(dsn: string, caFile: string, schema: string = DEFAULT_SCHEMA): Promise<void> {
-  const s = schemaName.safeParse(schema);
-  if (!s.success) throw new OrbitError('config', `vault schema: ${z.prettifyError(s.error)}`);
+  const s = validSchema(schema);
   await withClient(dsn, caFile, async (c) => {
-    const current = await versionIn(c, s.data);
-    if (current === 0) throw new OrbitError('config', `no vault schema in ${s.data}; run: orbit vault migrate`);
+    const current = await versionIn(c, s);
+    if (current === 0) throw new OrbitError('config', `no vault schema in ${s}; run: orbit vault migrate`);
     if (current !== SCHEMA_VERSION) {
-      throw new OrbitError('config', `vault schema ${s.data} is at version ${current}, this Orbit needs ${SCHEMA_VERSION}; run: orbit vault migrate`);
+      throw new OrbitError('config', `vault schema ${s} is at version ${current}, this Orbit needs ${SCHEMA_VERSION}; run: orbit vault migrate`);
     }
   });
 }

@@ -88,6 +88,8 @@ export interface Adapter {
   // Who granted access. Google asks Drive (or Gmail, for a mail-only grant); Notion's token reply names the workspace.
   // `scopes` are the integration's own scopes, the ones the grant must include.
   subject(http: HttpClient, tokens: Tokens, scopes: readonly string[]): Promise<Sent<Subject>>;
+  // P8.5 D6: the request that revokes a refresh token at the provider. Absent where the provider documents no revoke.
+  revoke?(refreshToken: string): { url: string; init: RequestInit };
 }
 
 const refusalBody = z.looseObject({
@@ -172,6 +174,10 @@ const isDriveScope = (s: string): boolean => s.startsWith('https://www.googleapi
 
 const google: Adapter = {
   pkce: true,
+  revoke: (refreshToken) => ({
+    url: 'https://oauth2.googleapis.com/revoke',
+    init: { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token: refreshToken }).toString() },
+  }),
   publicScopes: ['https://www.googleapis.com/auth/drive.file'], // non-sensitive: the app reads only the files a person picked
   authorize({ client, redirect, scopes, state, challenge }) {
     const url = new URL(GOOGLE.authorize);

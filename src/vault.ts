@@ -80,14 +80,14 @@ const KeyEntry = z.strictObject({
     .transform((b) => Buffer.from(b, 'base64'))
     .refine((b) => b.length === 32, 'a key is 32 random bytes in base64 (openssl rand -base64 32)'),
 });
-type Key = z.output<typeof KeyEntry>;
+export type Key = z.output<typeof KeyEntry>;
 const Ring = z
   .string()
   .transform((s) => safeJson(s))
   .pipe(z.array(KeyEntry).min(1).refine((ks) => new Set(ks.map((k) => k.kid)).size === ks.length, 'each key id is used once'));
 
 // The ring is read on first use: a state dir with no accounts needs no key. Errors name the variable, never a value.
-function ringFrom(env: Env): { active: Key; all: Key[] } {
+export function ringFrom(env: Env): { active: Key; all: Key[] } {
   const raw = env[KEYS_ENV];
   if (raw === undefined || raw === '') throw new OrbitError('config', `${KEYS_ENV} is not set; create a key with: openssl rand -base64 32`);
   const parsed = Ring.safeParse(raw);
@@ -97,49 +97,52 @@ function ringFrom(env: Env): { active: Key; all: Key[] } {
   return { active, all: parsed.data };
 }
 
-// ---- sealing (D7, L3): AES-256-GCM, a fresh nonce per write; the account id and integration are the associated data ---------
+// ---- boxes (D7, L3; P8.4 D2): AES-256-GCM, a fresh nonce per seal. The associated data binds a box to its place: an account's
+// id and integration, a secret's tenant and name. A box moved to another place does not open. Secrets use these too.
 
-const Envelope = z.strictObject({
-  v: z.literal(1),
+export const Box = z.strictObject({
   kid: KeyEntry.shape.kid,
-  integration: integrationName,
   iv: z.base64(),
   tag: z.base64(),
   data: z.base64(),
 });
+export type Box = z.output<typeof Box>;
+
+export function sealBox(key: Key, aad: Buffer, text: string): Box {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key.key, iv).setAAD(aad);
+  const data = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
+  return { kid: key.kid, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
+}
+
+// The plaintext. `what` names the thing in an error; a value never appears in one.
+export function openBox(ring: Key[], aad: Buffer, box: Box, what: string): string {
+  const key = ring.find((k) => k.kid === box.kid);
+  if (key === undefined) throw new OrbitError('config', `${what} was sealed with key '${box.kid}', which ${KEYS_ENV} does not hold`);
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key.key, Buffer.from(box.iv, 'base64'))
+      .setAAD(aad)
+      .setAuthTag(Buffer.from(box.tag, 'base64'));
+    return Buffer.concat([decipher.update(Buffer.from(box.data, 'base64')), decipher.final()]).toString('utf8');
+  } catch {
+    throw new OrbitError('config', `${KEYS_ENV} does not open ${what}: wrong key, or the data was changed`);
+  }
+}
+
+// An account file is a box plus its version marker and integration, which are the account's associated data.
+const Envelope = Box.extend({ v: z.literal(1), integration: integrationName });
 const aad = (id: string, integration: string) => Buffer.from(JSON.stringify([id, integration]));
 
 function seal(key: Key, id: string, rec: z.output<typeof Stored>): string {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key.key, iv);
-  cipher.setAAD(aad(id, rec.integration));
-  const data = Buffer.concat([cipher.update(JSON.stringify(rec), 'utf8'), cipher.final()]);
-  return JSON.stringify({
-    v: 1,
-    kid: key.kid,
-    integration: rec.integration,
-    iv: iv.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-    data: data.toString('base64'),
-  });
+  return JSON.stringify({ v: 1, integration: rec.integration, ...sealBox(key, aad(id, rec.integration), JSON.stringify(rec)) });
 }
 
 function open(ring: Key[], id: string, text: string, file: string): Account {
   const env = Envelope.safeParse(safeJson(text));
   if (!env.success) throw new OrbitError('state', `${file} is not an account file Orbit wrote`);
-  const key = ring.find((k) => k.kid === env.data.kid);
-  if (key === undefined) throw new OrbitError('config', `${file} was sealed with key '${env.data.kid}', which ${KEYS_ENV} does not hold`);
-  let plain: unknown;
-  try {
-    const decipher = createDecipheriv('aes-256-gcm', key.key, Buffer.from(env.data.iv, 'base64'));
-    decipher.setAAD(aad(id, env.data.integration));
-    decipher.setAuthTag(Buffer.from(env.data.tag, 'base64'));
-    plain = safeJson(Buffer.concat([decipher.update(Buffer.from(env.data.data, 'base64')), decipher.final()]).toString('utf8'));
-  } catch {
-    throw new OrbitError('config', `${KEYS_ENV} does not open account '${id}': wrong key, or the file was changed`);
-  }
-  const rec = Stored.safeParse(plain);
-  if (!rec.success || rec.data.integration !== env.data.integration) throw new OrbitError('state', `${file} holds no valid account`);
+  const { v: _v, integration, ...box } = env.data;
+  const rec = Stored.safeParse(safeJson(openBox(ring, aad(id, integration), box, file)));
+  if (!rec.success || rec.data.integration !== integration) throw new OrbitError('state', `${file} holds no valid account`);
   return { id, ...rec.data };
 }
 

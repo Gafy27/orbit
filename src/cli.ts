@@ -10,23 +10,51 @@ import { floorWarnings } from './schedule.ts';
 import { realClock, serve, type Clock } from './serve.ts';
 import { openSource } from './source.ts';
 import { acquireServeLock } from './state.ts';
+import { credentialsFile, resolveTarget } from './client.ts';
+import { runApi, runMigrate } from './service_main.ts';
+import { API_ONLY, API_OR_FILE, serviceCommand, type Flags } from './service_cli.ts';
+import { runWorker } from './worker.ts';
 
-// Each command's arguments are written once here; the usage line is built from them.
+// Each command's arguments are written once here; the usage line is built from them. The API commands (P8.3) are listed too.
 const usages = {
-  discover: '[JOB...]',
-  run: '[--dry-run] [JOB...]',
-  check: '[JOB...]',
+  discover: '[JOB...] [--local]',
+  run: '[--dry-run] [JOB...] | JOB [--wait]',
+  check: '[JOB...] [--local]',
   reset: 'JOB --yes',
   serve: '[JOB...]',
   auth: 'INTEGRATION',
+  api: '',
+  worker: '',
+  migrate: '[--bootstrap-tenant NAME]',
+  login: '--url URL < key',
+  apply: '-f FILE... [--dry-run]',
+  get: 'KIND [NAME] [-o yaml]',
+  delete: 'KIND NAME --yes',
+  secret: 'set NAME (--from-env VAR | --from-file FILE | --stdin)',
+  logs: 'RUN|JOB [--follow]',
 } as const;
 type Command = keyof typeof usages;
-const USAGE = `usage: ${(Object.keys(usages) as Command[]).map((c) => `orbit ${c} ${usages[c]}`).join(' | ')}`;
+const USAGE = `usage: ${(Object.keys(usages) as Command[]).map((c) => `orbit ${c} ${usages[c]}`.trim()).join(' | ')}`;
 
-const flags = { yes: { type: 'boolean' }, 'dry-run': { type: 'boolean' } } as const;
-const perJob: Record<Exclude<Command, 'serve' | 'auth'>, (job: Job, ctx: Ctx, opts: RunOpts) => Promise<number>> = {
+const flags = {
+  yes: { type: 'boolean' },
+  'dry-run': { type: 'boolean' },
+  'bootstrap-tenant': { type: 'string' },
+  local: { type: 'boolean' },
+  wait: { type: 'boolean' },
+  follow: { type: 'boolean' },
+  file: { type: 'string', short: 'f', multiple: true },
+  output: { type: 'string', short: 'o' },
+  url: { type: 'string' },
+  'from-env': { type: 'string' },
+  'from-file': { type: 'string' },
+  stdin: { type: 'boolean' },
+} as const;
+// The file-mode commands that have no API route yet: with credentials they say so, and --local runs them.
+const FILE_ONLY: Command[] = ['check', 'discover'];
+const perJob: Record<'discover' | 'run' | 'check' | 'reset', (job: Job, ctx: Ctx, opts: RunOpts) => Promise<number>> = {
   discover: discoverJob,
-  run: runJob,
+  run: async (job, ctx, opts) => (await runJob(job, ctx, opts)).exit,
   check: checkJob,
   reset: resetJob,
 };
@@ -44,9 +72,19 @@ export interface Deps {
   stop?: AbortSignal;
   clock?: Clock;
   random?: () => number;
+  // The API commands' plain-text output and their stdin and pauses (P8.3). Test seams; the defaults are the process's own.
+  out?: (text: string) => void;
+  err?: (text: string) => void;
+  stdin?: () => Promise<string>;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 const stdout: Log = (event) => console.log(JSON.stringify({ ts: new Date().toISOString(), ...event }));
+const readStdin = async (): Promise<string> => {
+  let text = '';
+  for await (const chunk of process.stdin) text += chunk;
+  return text;
+};
 
 // The system browser, when there is one (P6.6 D2). The URL is printed too, so a headless host can be driven by hand.
 const openBrowser = (url: string): void => {
@@ -59,6 +97,9 @@ const openBrowser = (url: string): void => {
 // With several jobs, the first job that does not exit 0 sets the code (P3.1 D4).
 export async function main(argv: string[], deps: Deps = {}): Promise<number> {
   const { env = process.env, log = stdout } = deps;
+  const out = deps.out ?? ((text: string) => void process.stdout.write(text));
+  const err = deps.err ?? ((text: string) => void process.stderr.write(text));
+  const stop = deps.stop ?? new AbortController().signal; // a shutdown request (P5.2 D3, P8.6 D6)
   try {
     let args;
     try {
@@ -76,12 +117,42 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
       }
     }
     const dryRun = args.values['dry-run'] === true;
-    if (dryRun && command !== 'run') throw new OrbitError('config', '--dry-run applies to orbit run only');
+    if (dryRun && command !== 'run' && command !== 'apply') throw new OrbitError('config', '--dry-run applies to orbit run and orbit apply only');
+
+    // The service commands read the environment, not a job file (P8.2, P8.1 D6): they run before the config is loaded.
+    if (command === 'api' || command === 'migrate' || command === 'worker') {
+      if (wanted.length > 0) throw new OrbitError('config', USAGE);
+      if (command === 'api') return await runApi(env, log, stop);
+      if (command === 'worker') return await runWorker(env, { log, stop, fetch: deps.fetch, openSource: deps.openSource, openDestination: deps.openDestination });
+      return await runMigrate(env, args.values['bootstrap-tenant'], log);
+    }
+
+    // P8.3 D1: the API commands. `run` and `reset` take the API when there are credentials; --local forces the file. Every command
+    // that has a choice says which mode it used, so a file-mode run is never taken for an API run.
+    // Only the commands with an API mode look at the credentials: a broken login file cannot change `serve` or `auth`.
+    const apiAware = API_ONLY.includes(command) || API_OR_FILE.includes(command) || FILE_ONLY.includes(command);
+    const target = apiAware && args.values.local !== true ? resolveTarget(env, credentialsFile(env)) : undefined;
+    const local = args.values.local === true;
+    if (API_ONLY.includes(command) || (target && API_OR_FILE.includes(command))) {
+      if (local && API_ONLY.includes(command)) throw new OrbitError('config', `orbit ${command} needs the API: --local does not apply`);
+      if (target) err(`mode: api ${target.url}\n`);
+      const ctx = {
+        target,
+        credentials: credentialsFile(env),
+        env,
+        fetch: deps.fetch ?? fetch,
+        out,
+        stdin: deps.stdin ?? readStdin,
+        sleep: deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms))),
+      };
+      return await serviceCommand(command, wanted, args.values as Flags, ctx);
+    }
+    if (target && FILE_ONLY.includes(command)) throw new OrbitError('config', `orbit ${command} has no API route yet: run it with --local`);
+    if (API_OR_FILE.includes(command) || FILE_ONLY.includes(command)) log({ event: 'mode', mode: 'file' });
 
     const settings = loadSettings(env);
     const { jobs, timezone, integrations, connect } = loadConfig(settings.configPath);
     // The seams a run shares: the state dir, the integrations, the log, the shutdown signal (P5.2) and the test hooks.
-    const stop = deps.stop ?? new AbortController().signal;
     // P6.8 D7: a hosted account's status change is queued here; the connect listener, when it runs, sends it.
     const outbox = new Outbox();
     const grantDeps: GrantDeps = {
@@ -121,6 +192,7 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
       openDestination: deps.openDestination ?? openDestination,
       fetch: deps.fetch,
       retry: deps.retry,
+      stop,
     };
     if (command === 'check' || command === 'serve') {
       for (const w of floorWarnings(selected, timezone)) log({ event: 'warning', ...w });
@@ -159,7 +231,7 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
 
     // Every job runs, even after one fails (P3.1 D4); the code is the first non-zero one.
     const codes: number[] = [];
-    for (const job of selected) codes.push(await perJob[command](job, ctx, { dryRun }));
+    for (const job of selected) codes.push(await perJob[command as keyof typeof perJob](job, ctx, { dryRun }));
     return codes.find((c) => c !== 0) ?? 0;
   } catch (e) {
     const err = toOrbitError(e);
